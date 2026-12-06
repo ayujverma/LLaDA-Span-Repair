@@ -257,33 +257,75 @@ class _TinyCharTokenizer:
         return bytes(i % 128 for i in ids).decode("ascii", errors="replace")
 
 
-def _cmd_eval_baselines(args: argparse.Namespace) -> int:
-    from .data.schema import read_jsonl
+def _load_adapter_and_tok(
+    args: argparse.Namespace,
+    *,
+    use_lora: bool = False,
+    lora_r: int = 16,
+    gradient_checkpointing: bool = False,
+    checkpoint_dir: Path | None = None,
+):
+    import torch
+
     from .env import DTYPES, resolve_device
-    from .eval import EvalConfig, evaluate_benchmark
     from .models.llada import build_llada_adapter
     from .models.tiny_mdm import build_tiny_adapter
 
     t0 = time.perf_counter()
     device = resolve_device(args.device, strict_fp32=args.strict_fp32)
     dtype = DTYPES[args.dtype]
-
     if args.backbone == "tiny":
-        adapter = build_tiny_adapter(seed=args.seed, dtype=dtype, device=device)
-        tokenizer = _TinyCharTokenizer()
-    else:
-        if args.model_dir is None:
-            raise ValueError("--model-dir is required when --backbone llada")
-        print(f"[eval-baselines] loading {args.model_dir} onto {device} ({args.dtype})...", file=sys.stderr, flush=True)
-        adapter, tokenizer = build_llada_adapter(
-            args.model_dir,
-            device=device,
+        adapter = build_tiny_adapter(
+            seed=args.seed,
             dtype=dtype,
-            use_lora=False,
-            gradient_checkpointing=False,
-            local_files_only=True,
+            device=device,
+            gradient_checkpointing=gradient_checkpointing,
         )
-        print(f"[eval-baselines] loaded model in {time.perf_counter() - t0:.2f}s", file=sys.stderr, flush=True)
+        if checkpoint_dir is not None and (checkpoint_dir / "tiny_model.pt").is_file():
+            state = torch.load(checkpoint_dir / "tiny_model.pt", map_location=device, weights_only=True)
+            adapter.model.load_state_dict(state)  # type: ignore[attr-defined]
+        return adapter, _TinyCharTokenizer()
+
+    if args.model_dir is None:
+        raise ValueError("--model-dir is required when --backbone llada")
+    lora_dir: Path | None = None
+    if checkpoint_dir is not None and (checkpoint_dir / "adapter").is_dir():
+        lora_dir = checkpoint_dir / "adapter"
+    print(f"[sv-t2m] loading {args.model_dir} onto {device} ({args.dtype})...", file=sys.stderr, flush=True)
+    adapter, tokenizer = build_llada_adapter(
+        args.model_dir,
+        device=device,
+        dtype=dtype,
+        use_lora=use_lora,
+        lora_r=lora_r,
+        lora_adapter_dir=lora_dir,
+        gradient_checkpointing=gradient_checkpointing,
+        local_files_only=True,
+    )
+    print(f"[sv-t2m] loaded model in {time.perf_counter() - t0:.2f}s", file=sys.stderr, flush=True)
+    return adapter, tokenizer
+
+
+def _cmd_eval_baselines(args: argparse.Namespace) -> int:
+    from .data.schema import read_jsonl
+    from .detector import load_prism_probe, load_span_detector
+    from .eval import EvalConfig, evaluate_benchmark
+
+    ckpt_dir: Path | None = getattr(args, "checkpoint_dir", None)
+    adapter, tokenizer = _load_adapter_and_tok(
+        args,
+        use_lora=False,
+        gradient_checkpointing=False,
+        checkpoint_dir=ckpt_dir,
+    )
+
+    span_head_path: Path | None = getattr(args, "span_head_path", None)
+    if span_head_path is None and ckpt_dir is not None and (ckpt_dir / "span_detector.pt").is_file():
+        span_head_path = ckpt_dir / "span_detector.pt"
+    span_scorer = load_span_detector(span_head_path, device=adapter.device) if span_head_path is not None else None
+
+    prism_path: Path | None = getattr(args, "prism_probe_path", None)
+    prism_probe = load_prism_probe(prism_path, device=adapter.device) if prism_path is not None else None
 
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     samplers = [s.strip() for s in args.samplers.split(",") if s.strip()]
@@ -297,6 +339,9 @@ def _cmd_eval_baselines(args: argparse.Namespace) -> int:
         block_length=args.block_length,
         temperature=args.temperature,
         remask_k=args.remask_k,
+        det_threshold=None if args.det_threshold < 0.0 else args.det_threshold,
+        divr_candidates=args.divr_candidates,
+        max_repair_rounds=args.max_repair_rounds if args.max_repair_rounds > 0 else None,
         timeout_s=args.timeout_s,
         seed=args.seed,
     )
@@ -317,6 +362,8 @@ def _cmd_eval_baselines(args: argparse.Namespace) -> int:
                     sampler_name=sampler_name,
                     budget=budget,
                     config=eval_cfg,
+                    span_scorer=span_scorer,
+                    prism_probe=prism_probe,
                     out_dir=run_dir,
                     progress_fn=lambda msg: print(msg, file=sys.stderr, flush=True),
                 )
@@ -329,29 +376,60 @@ def _cmd_eval_baselines(args: argparse.Namespace) -> int:
     return 0
 
 
-def _load_adapter_and_tok(args: argparse.Namespace):
-    from .env import DTYPES, resolve_device
-    from .models.llada import build_llada_adapter
-    from .models.tiny_mdm import build_tiny_adapter
+def _cmd_train(args: argparse.Namespace) -> int:
+    from .training import TrainConfig, build_training_corpus, train_model
 
-    t0 = time.perf_counter()
-    device = resolve_device(args.device, strict_fp32=args.strict_fp32)
-    dtype = DTYPES[args.dtype]
-    if args.backbone == "tiny":
-        return build_tiny_adapter(seed=args.seed, dtype=dtype, device=device), _TinyCharTokenizer()
-    if args.model_dir is None:
-        raise ValueError("--model-dir is required when --backbone llada")
-    print(f"[sv-t2m] loading {args.model_dir} onto {device} ({args.dtype})...", file=sys.stderr, flush=True)
-    adapter, tokenizer = build_llada_adapter(
-        args.model_dir,
-        device=device,
-        dtype=dtype,
-        use_lora=False,
-        gradient_checkpointing=False,
-        local_files_only=True,
+    adapter, tokenizer = _load_adapter_and_tok(
+        args,
+        use_lora=True,
+        lora_r=args.lora_r,
+        gradient_checkpointing=not args.no_gradient_checkpointing,
     )
-    print(f"[sv-t2m] loaded model in {time.perf_counter() - t0:.2f}s", file=sys.stderr, flush=True)
-    return adapter, tokenizer
+    tasks = tuple(t.strip() for t in args.tasks.split(",") if t.strip())
+    corpus = build_training_corpus(
+        data_dir=args.data_dir,
+        tokenizer=tokenizer,
+        rollouts_path=args.rollouts_path,
+        tasks=tasks,
+        max_prompt_tokens=args.max_prompt_tokens,
+        max_target_tokens=args.max_target_tokens,
+        max_draft_tokens=args.max_draft_tokens,
+        span_len=args.span_len,
+        max_per_task=args.max_per_task,
+    )
+    cfg = TrainConfig(
+        method=args.method,
+        max_updates=args.max_updates,
+        micro_batch_size=args.micro_batch_size,
+        grad_accum_steps=args.grad_accum_steps,
+        lr=args.lr,
+        head_lr=args.head_lr,
+        weight_decay=args.weight_decay,
+        warmup_steps=args.warmup_steps,
+        grad_clip=args.grad_clip,
+        w_rep=args.w_rep,
+        w_mask=args.w_mask,
+        w_det=args.w_det,
+        mil_bag_weight=args.mil_bag_weight,
+        ce_chunk_size=args.ce_chunk_size,
+        span_len=args.span_len,
+        mlp_hidden=args.mlp_hidden,
+        pooling=args.pooling,
+        det_dropout=args.dropout,
+        pass1_temperature=args.pass1_temperature,
+        log_every=args.log_every,
+        seed=args.seed,
+    )
+    summary = train_model(
+        adapter,
+        corpus,
+        config=cfg,
+        out_dir=args.out_dir,
+        init_span_head_path=args.init_span_head,
+        progress_fn=lambda msg: print(msg, file=sys.stderr, flush=True),
+    )
+    print(json.dumps(summary, indent=2))
+    return 0
 
 
 def _cmd_collect_rollouts(args: argparse.Namespace) -> int:
@@ -495,6 +573,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--span-len", type=int, default=16)
     p_eval.add_argument("--block-length", type=int, default=32)
     p_eval.add_argument("--remask-k", type=int, default=8)
+    p_eval.add_argument("--det-threshold", type=float, default=0.5, help="Threshold for g_m/PRISM (<0 disables)")
+    p_eval.add_argument("--divr-candidates", type=int, default=2)
+    p_eval.add_argument("--max-repair-rounds", type=int, default=1)
+    p_eval.add_argument("--checkpoint-dir", type=Path, default=None)
+    p_eval.add_argument("--span-head-path", type=Path, default=None)
+    p_eval.add_argument("--prism-probe-path", type=Path, default=None)
     p_eval.add_argument("--temperature", type=float, default=0.0)
     p_eval.add_argument("--timeout-s", type=float, default=5.0)
     p_eval.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
@@ -550,6 +634,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate.add_argument("--strict-fp32", action="store_true")
     p_gate.add_argument("--out-dir", type=Path, required=True)
     p_gate.set_defaults(func=_cmd_detector_gate)
+
+    p_tr = sub.add_parser("train", help="Train SV-T2M, CDLM, or SCOPE with LoRA + sequential backward")
+    p_tr.add_argument("--method", required=True, choices=["sv_t2m", "cdlm", "scope"])
+    p_tr.add_argument("--backbone", default="tiny", choices=["tiny", "llada"])
+    p_tr.add_argument("--model-dir", type=Path, default=None)
+    p_tr.add_argument("--data-dir", type=Path, required=True)
+    p_tr.add_argument("--rollouts-path", type=Path, default=None)
+    p_tr.add_argument("--init-span-head", type=Path, default=None)
+    p_tr.add_argument("--tasks", default="crb,countdown,gsm8k")
+    p_tr.add_argument("--max-per-task", type=int, default=None)
+    p_tr.add_argument("--max-updates", type=int, default=400)
+    p_tr.add_argument("--micro-batch-size", type=int, default=4)
+    p_tr.add_argument("--grad-accum-steps", type=int, default=4)
+    p_tr.add_argument("--lr", type=float, default=1e-4)
+    p_tr.add_argument("--head-lr", type=float, default=5e-4)
+    p_tr.add_argument("--weight-decay", type=float, default=1e-2)
+    p_tr.add_argument("--warmup-steps", type=int, default=20)
+    p_tr.add_argument("--grad-clip", type=float, default=1.0)
+    p_tr.add_argument("--w-rep", type=float, default=1.0)
+    p_tr.add_argument("--w-mask", type=float, default=0.25)
+    p_tr.add_argument("--w-det", type=float, default=0.5)
+    p_tr.add_argument("--mil-bag-weight", type=float, default=0.25)
+    p_tr.add_argument("--lora-r", type=int, default=16)
+    p_tr.add_argument("--no-gradient-checkpointing", action="store_true")
+    p_tr.add_argument("--span-len", type=int, default=16)
+    p_tr.add_argument("--mlp-hidden", type=int, default=128)
+    p_tr.add_argument("--pooling", default="mil", choices=["mil", "mean", "mean_max"])
+    p_tr.add_argument("--dropout", type=float, default=0.2)
+    p_tr.add_argument("--max-prompt-tokens", type=int, default=384)
+    p_tr.add_argument("--max-target-tokens", type=int, default=128)
+    p_tr.add_argument("--max-draft-tokens", type=int, default=512)
+    p_tr.add_argument("--ce-chunk-size", type=int, default=1024)
+    p_tr.add_argument("--pass1-temperature", type=float, default=0.7)
+    p_tr.add_argument("--log-every", type=int, default=10)
+    p_tr.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
+    p_tr.add_argument("--dtype", default="float32", choices=["float32", "float64", "bfloat16", "float16"])
+    p_tr.add_argument("--seed", type=int, default=0)
+    p_tr.add_argument("--strict-fp32", action="store_true")
+    p_tr.add_argument("--out-dir", type=Path, required=True)
+    p_tr.set_defaults(func=_cmd_train)
 
     return parser
 

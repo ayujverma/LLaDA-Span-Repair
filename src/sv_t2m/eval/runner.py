@@ -7,20 +7,28 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 
 import torch
 
 from ..data.schema import BenchmarkExample
 from ..env import synchronize
 from ..meter import ForwardMeter
+
+if TYPE_CHECKING:
+    from ..detector.head import PRISMTokenProbe
 from ..models.contract import MDMAdapter, MDMBatch
 from ..sampling import (
+    DiVRConfig,
+    DiVRSearchSampler,
     OrdinaryConfig,
     OrdinarySampler,
+    PRISMConfig,
+    PRISMTokenRemaskSampler,
     ReMDMConfSampler,
     ReMDMConfig,
     SamplerResult,
+    SpanScorer,
     SpanT2MConfig,
     SpanT2MSampler,
 )
@@ -42,6 +50,9 @@ class EvalConfig:
     block_length: int | None = 32
     temperature: float = 0.0
     remask_k: int = 8
+    det_threshold: float | None = 0.5
+    divr_candidates: int = 2
+    max_repair_rounds: int | None = 1
     timeout_s: float = 5.0
     seed: int = 0
 
@@ -122,8 +133,15 @@ def build_eval_batch(
     return batch, prompt_lens, resp_lens
 
 
-def build_sampler(name: str, *, budget: int, cfg: EvalConfig):
-    if name == "ordinary":
+def build_sampler(
+    name: str,
+    *,
+    budget: int,
+    cfg: EvalConfig,
+    span_scorer: SpanScorer | None = None,
+    prism_probe: PRISMTokenProbe | None = None,
+):
+    if name in ("ordinary", "cdlm"):
         return OrdinarySampler(
             OrdinaryConfig(
                 steps=budget,
@@ -131,7 +149,7 @@ def build_sampler(name: str, *, budget: int, cfg: EvalConfig):
                 block_length=cfg.block_length,
             )
         )
-    if name == "remdm_conf":
+    if name in ("remdm_conf", "scope"):
         draft_nfes = max(1, budget // 2)
         return ReMDMConfSampler(
             ReMDMConfig(
@@ -158,7 +176,62 @@ def build_sampler(name: str, *, budget: int, cfg: EvalConfig):
                 block_length=cfg.block_length,
             )
         )
-    raise ValueError(f"Unknown sampler {name!r}; expected one of ordinary, remdm_conf, span_t2m")
+    if name == "sv_t2m":
+        repair_nfes = max(1, budget // 4)
+        draft_nfes = max(1, budget - repair_nfes)
+        return SpanT2MSampler(
+            SpanT2MConfig(
+                total_budget=budget,
+                draft_nfes=draft_nfes,
+                span_len=cfg.span_len,
+                top_k_spans=1,
+                threshold=cfg.det_threshold,
+                regen_steps_per_round=repair_nfes,
+                max_rounds=cfg.max_repair_rounds,
+                zero_extra_nfe_score=True,
+                temperature=cfg.temperature,
+                block_length=cfg.block_length,
+            ),
+            span_scorer=span_scorer,
+        )
+    if name == "prism_frozen":
+        repair_nfes = max(1, budget // 4)
+        draft_nfes = max(1, budget - repair_nfes)
+        return PRISMTokenRemaskSampler(
+            PRISMConfig(
+                total_budget=budget,
+                draft_nfes=draft_nfes,
+                remask_k=cfg.remask_k,
+                threshold=cfg.det_threshold,
+                regen_steps_per_round=repair_nfes,
+                max_rounds=cfg.max_repair_rounds,
+                zero_extra_nfe_score=True,
+                temperature=cfg.temperature,
+                block_length=cfg.block_length,
+            ),
+            token_probe=prism_probe,
+        )
+    if name == "divr":
+        search_reserve = max(2, budget // 3)
+        draft_nfes = max(1, budget - search_reserve)
+        cand_steps = max(1, (search_reserve - cfg.divr_candidates) // max(1, cfg.divr_candidates))
+        return DiVRSearchSampler(
+            DiVRConfig(
+                total_budget=budget,
+                draft_nfes=draft_nfes,
+                span_len=cfg.span_len,
+                top_k_spans=1,
+                threshold=cfg.det_threshold,
+                num_candidates=cfg.divr_candidates,
+                candidate_regen_steps=cand_steps,
+                temperature=cfg.temperature,
+                block_length=cfg.block_length,
+            ),
+            verifier=span_scorer,
+        )
+    raise ValueError(
+        f"Unknown sampler {name!r}; expected one of ordinary, cdlm, remdm_conf, scope, span_t2m, sv_t2m, prism_frozen, divr"
+    )
 
 
 def evaluate_benchmark(
@@ -169,6 +242,8 @@ def evaluate_benchmark(
     sampler_name: str,
     budget: int,
     config: EvalConfig | None = None,
+    span_scorer: SpanScorer | None = None,
+    prism_probe: PRISMTokenProbe | None = None,
     out_dir: Path | None = None,
     progress_fn: Callable[[str], None] | None = None,
 ) -> dict:
@@ -177,7 +252,13 @@ def evaluate_benchmark(
         raise ValueError("examples must be non-empty")
 
     cfg = config or EvalConfig()
-    sampler = build_sampler(sampler_name, budget=budget, cfg=cfg)
+    sampler = build_sampler(
+        sampler_name,
+        budget=budget,
+        cfg=cfg,
+        span_scorer=span_scorer,
+        prism_probe=prism_probe,
+    )
     adapter.model.eval()  # type: ignore[attr-defined]
 
     gen = torch.Generator(device="cpu").manual_seed(cfg.seed)
