@@ -37,6 +37,7 @@ class EvalConfig:
     batch_size: int = 4
     max_prompt_tokens: int = 384
     max_new_tokens: int = 128
+    max_draft_tokens: int = 384
     span_len: int = 16
     block_length: int | None = 32
     temperature: float = 0.0
@@ -72,6 +73,7 @@ def build_eval_batch(
     pad_token_id: int,
     max_prompt_tokens: int,
     max_new_tokens: int,
+    max_draft_tokens: int = 384,
     device: torch.device,
 ) -> tuple[MDMBatch, list[int], list[int]]:
     """Tokenize and pad a batch of from-scratch or CRB in-place revision examples."""
@@ -83,8 +85,8 @@ def build_eval_batch(
         p_ids = format_prompt_ids(ex.prompt, tokenizer, max_prompt_tokens=max_prompt_tokens)
         if ex.task == "crb" and ex.initial_draft is not None:
             r_ids = list(tokenizer.encode(ex.initial_draft, add_special_tokens=False))
-            if len(r_ids) > max_new_tokens:
-                r_ids = r_ids[:max_new_tokens]
+            if len(r_ids) > max_draft_tokens:
+                r_ids = r_ids[:max_draft_tokens]
         else:
             r_ids = [mask_token_id] * max_new_tokens
 
@@ -202,6 +204,7 @@ def evaluate_benchmark(
             pad_token_id=adapter.tokens.pad_token_id,
             max_prompt_tokens=cfg.max_prompt_tokens,
             max_new_tokens=cfg.max_new_tokens,
+            max_draft_tokens=cfg.max_draft_tokens,
             device=adapter.device,
         )
 

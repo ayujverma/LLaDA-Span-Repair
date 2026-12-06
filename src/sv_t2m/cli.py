@@ -292,6 +292,7 @@ def _cmd_eval_baselines(args: argparse.Namespace) -> int:
         batch_size=args.batch_size,
         max_prompt_tokens=args.max_prompt_tokens,
         max_new_tokens=args.max_new_tokens,
+        max_draft_tokens=args.max_draft_tokens,
         span_len=args.span_len,
         block_length=args.block_length,
         temperature=args.temperature,
@@ -381,6 +382,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--batch-size", type=int, default=4)
     p_eval.add_argument("--max-prompt-tokens", type=int, default=384)
     p_eval.add_argument("--max-new-tokens", type=int, default=128)
+    p_eval.add_argument("--max-draft-tokens", type=int, default=384)
     p_eval.add_argument("--span-len", type=int, default=16)
     p_eval.add_argument("--block-length", type=int, default=32)
     p_eval.add_argument("--remask-k", type=int, default=8)

@@ -87,6 +87,24 @@ def test_evaluate_benchmark_crb_in_place_mode(tmp_path: Path) -> None:
     assert summary["crb_hit_at_1"] is not None
     assert summary["clean_damage_rate"] is not None
 
+    # Long CRB clean control (> max_new_tokens) must NOT be truncated when max_draft_tokens is larger.
+    long_clean = "def f(x):\n    " + "y = x + 1\n    " * 6 + "return y\n"
+    ex_long_clean = [
+        BenchmarkExample(
+            example_id="crb/long_clean",
+            task="crb",
+            split="test",
+            prompt="Check f(x)",
+            reference_solution=long_clean,
+            initial_draft=long_clean,
+            metadata={"entry_point": "f", "base_input": [[1], [2]], "plus_input": [], "is_clean": True, "bug_line": None},
+        )
+    ]
+    cfg_trunc_check = EvalConfig(batch_size=1, max_prompt_tokens=32, max_new_tokens=16, max_draft_tokens=256)
+    ord_summary = evaluate_benchmark(adapter, tok, ex_long_clean, sampler_name="ordinary", budget=8, config=cfg_trunc_check)
+    assert ord_summary["clean_damage_rate"] == 0.0
+    assert ord_summary["mean_realized_nfes"] == 0.0
+
 
 def test_cli_eval_baselines_smoke(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"

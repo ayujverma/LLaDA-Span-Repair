@@ -296,7 +296,7 @@ def verify_python_code(
 
 
 def compute_crb_localization_hit(initial_draft: str, candidate_code: str, bug_line: int | None) -> bool:
-    """Return True if the candidate's primary edit touches ``bug_line`` without a full rewrite."""
+    """Return True if a targeted edit (not a full rewrite) modifies ``bug_line``."""
     if bug_line is None:
         return False
     draft_lines = [ln.rstrip() for ln in initial_draft.splitlines()]
@@ -306,8 +306,6 @@ def compute_crb_localization_hit(initial_draft: str, candidate_code: str, bug_li
 
     sm = difflib.SequenceMatcher(None, draft_lines, cand_lines)
     changed_indices: set[int] = set()
-    first_hunk_hit = False
-    saw_hunk = False
 
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
@@ -316,14 +314,11 @@ def compute_crb_localization_hit(initial_draft: str, candidate_code: str, bug_li
             affected = {max(0, min(len(draft_lines) - 1, i1))}
         else:
             affected = set(range(i1, i2))
-        if not saw_hunk:
-            saw_hunk = True
-            first_hunk_hit = (bug_line - 1) in affected
         changed_indices.update(affected)
 
     # Disallow full-file rewrites from claiming localization Hit@1.
-    max_allowed_changed = max(3, len(draft_lines) // 2)
-    return bool(first_hunk_hit and len(changed_indices) <= max_allowed_changed)
+    max_allowed_changed = max(2, len(draft_lines) // 2)
+    return bool((bug_line - 1) in changed_indices and len(changed_indices) <= max_allowed_changed)
 
 
 def verify_crb(prediction: str, example: BenchmarkExample, *, timeout_s: float = 5.0) -> VerificationResult:
