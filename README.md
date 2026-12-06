@@ -7,11 +7,14 @@ Research codebase for **SV-T2M** (Span-Verified Mask-and-Regenerate) on `GSAI-ML
 - **Stage 0 (complete, verified on Mac + Lonestar6 A100):**
   - Package skeleton, `ForwardMeter`, unshifted bidirectional `MDMAdapter`, ~1M `TinyMDM`, `env_check.slurm`, `vram_gate.slurm` (`17.346 GiB` peak VRAM at `L=512, micro_batch=4`).
 - **Stage 1 (complete, verified on Mac + Lonestar6 A100 `3647018`):**
-  - `LLaDA-8B-Instruct` adapter (`sv_t2m.models.llada`) + `OrdinarySampler`, `ReMDMConfSampler`, and `SpanT2MSampler` at matched NFEs (`~0.4–0.6s` per 16-NFE sample on A100).
-- **Stage 2 (complete locally, ready for TACC data prep + baseline sweeps):**
-  - Benchmark loaders & generators (`sv_t2m.data`): `CRB`, `HumanEval+`, `MBPP+`, `Countdown` (3–4 numbers), `GSM8K`.
-  - Strict verifiers (`sv_t2m.eval.verifiers`): AST exact-rational Countdown, GSM8K canonical decimal, subprocess-isolated Python sandbox with timeouts, CRB localization `Hit@1` & clean-draft damage.
-  - NFE-matched evaluator (`sv_t2m.eval.runner`), `sv-t2m prepare-data`, `sv-t2m eval-baselines`, `scripts/tacc/download_data.sh`, and 3-GPU single-node `scripts/tacc/stage2_baselines.slurm`.
+  - `LLaDA-8B-Instruct` adapter (`sv_t2m.models.llada`) + `OrdinarySampler`, `ReMDMConfSampler`, and `SpanT2MSampler` at matched NFEs.
+- **Stage 2 (complete locally & verified on Lonestar6 50-example sweep `3647407`):**
+  - Datasets & builders (`sv_t2m.data`): `CRB`, `HumanEval+`, `MBPP+`, `Countdown`, `GSM8K`.
+  - Verifiers & NFE-matched evaluator (`sv_t2m.eval`), `scripts/tacc/download_data.sh`, `scripts/tacc/stage2_baselines.slurm`.
+- **Stage 3 (complete locally, ready for TACC early detector gate):**
+  - Zero-extra-NFE `SpanDetectorHead` (`g_m`) + `PRISMTokenProbe` baseline + `AUROC`/`Hit@1` metrics (`sv_t2m.detector`).
+  - On-policy & counterfactual span rollout collector (`sv-t2m collect-rollouts`) + Stage 3 comparator (`sv-t2m detector-gate`).
+  - `scripts/tacc/stage3_detector_gate.slurm` (1-GPU A100 early gate verifying `g_m` beats raw token probs & `PRISM` on held-out from-scratch & CRB rollouts).
 
 ## Local Setup & Tests (Mac)
 
@@ -26,10 +29,8 @@ python3 -m venv .venv
 ## TACC Lonestar6 Commands (User-Submitted)
 
 ```bash
-# On login node: download & prepare datasets into $WORK/sv_t2m/data
 cd "$WORK/sv_t2m/repo"
-bash scripts/tacc/download_data.sh
-
-# On compute node (uses 3 A100 GPUs on 1 node, 1 GPU per sampler):
-sbatch scripts/tacc/stage2_baselines.slurm
+bash scripts/tacc/download_data.sh          # login node
+sbatch scripts/tacc/stage2_baselines.slurm  # 3-GPU single-node baseline sweep
+sbatch scripts/tacc/stage3_detector_gate.slurm  # 1-GPU Stage 3 early detector gate
 ```
