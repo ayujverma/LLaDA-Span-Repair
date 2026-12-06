@@ -4,7 +4,7 @@
 #SBATCH -p gpu-a100
 #SBATCH -N 1
 #SBATCH -n 1
-#SBATCH -t 04:00:00
+#SBATCH -t 08:00:00
 #SBATCH -o runs/slurm/%x-%j.out
 #SBATCH --no-requeue
 #
@@ -38,6 +38,20 @@ nvidia-smi --query-gpu=index,pci.bus_id,name,memory.total,driver_version --forma
 n_gpus=$(wc -l < "$OUT/gpu_inventory.txt")
 [[ "$n_gpus" -ge 3 ]] || die "expected 3 A100 GPUs on gpu-a100 node, found $n_gpus"
 
+# Stage HF weights once onto node-local /tmp when enough space is free to avoid 3x Lustre contention.
+MODEL_PATH=$SV_T2M_HF_MODEL
+TMP_MODEL="/tmp/sv_t2m_hf_${SLURM_JOB_ID}/LLaDA-8B-Instruct"
+cleanup_tmp() { rm -rf "/tmp/sv_t2m_hf_${SLURM_JOB_ID}"; }
+trap cleanup_tmp EXIT
+avail_gb=$(df -BG --output=avail /tmp | tail -1 | tr -dc '0-9')
+if [[ -n "$avail_gb" && "$avail_gb" -ge 25 ]]; then
+    echo "Staging LLaDA-8B-Instruct to /tmp (${avail_gb}G free)..."
+    mkdir -p "$(dirname "$TMP_MODEL")"
+    cp -r "$SV_T2M_HF_MODEL" "$TMP_MODEL"
+    MODEL_PATH=$TMP_MODEL
+    echo "Staged model to $MODEL_PATH"
+fi
+
 EXTRA_ARGS=()
 if [[ -n "$MAX_EXAMPLES" ]]; then
     EXTRA_ARGS+=(--max-examples "$MAX_EXAMPLES")
@@ -47,13 +61,15 @@ run_worker() {
     local gpu_idx=$1 sampler=$2
     CUDA_VISIBLE_DEVICES=$gpu_idx PYTHONUNBUFFERED=1 "$SV_T2M_CLI" eval-baselines \
         --backbone llada \
-        --model-dir "$SV_T2M_HF_MODEL" \
+        --model-dir "$MODEL_PATH" \
         --data-dir "$SV_T2M_DATA" \
         --tasks "$TASKS" \
         --split "$SPLIT" \
         --samplers "$sampler" \
         --budgets "$BUDGETS" \
         --batch-size "$BATCH_SIZE" \
+        --max-new-tokens 128 \
+        --max-draft-tokens 384 \
         --device cuda \
         --dtype bfloat16 \
         --out-dir "$OUT/$sampler" \
