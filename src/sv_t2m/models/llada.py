@@ -175,6 +175,7 @@ def load_llada_raw_model(
             config=config,
             local_files_only=local_files_only,
             dtype=dtype,
+            low_cpu_mem_usage=True,
         )
     else:
         model = AutoModelForCausalLM.from_pretrained(
@@ -183,6 +184,7 @@ def load_llada_raw_model(
             local_files_only=local_files_only,
             trust_remote_code=True,
             dtype=dtype,
+            low_cpu_mem_usage=True,
         )
     return model.to(device)
 
