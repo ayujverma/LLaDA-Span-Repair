@@ -329,6 +329,113 @@ def _cmd_eval_baselines(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_adapter_and_tok(args: argparse.Namespace):
+    from .env import DTYPES, resolve_device
+    from .models.llada import build_llada_adapter
+    from .models.tiny_mdm import build_tiny_adapter
+
+    t0 = time.perf_counter()
+    device = resolve_device(args.device, strict_fp32=args.strict_fp32)
+    dtype = DTYPES[args.dtype]
+    if args.backbone == "tiny":
+        return build_tiny_adapter(seed=args.seed, dtype=dtype, device=device), _TinyCharTokenizer()
+    if args.model_dir is None:
+        raise ValueError("--model-dir is required when --backbone llada")
+    print(f"[sv-t2m] loading {args.model_dir} onto {device} ({args.dtype})...", file=sys.stderr, flush=True)
+    adapter, tokenizer = build_llada_adapter(
+        args.model_dir,
+        device=device,
+        dtype=dtype,
+        use_lora=False,
+        gradient_checkpointing=False,
+        local_files_only=True,
+    )
+    print(f"[sv-t2m] loaded model in {time.perf_counter() - t0:.2f}s", file=sys.stderr, flush=True)
+    return adapter, tokenizer
+
+
+def _cmd_collect_rollouts(args: argparse.Namespace) -> int:
+    from .data.schema import read_jsonl
+    from .detector import RolloutConfig, collect_rollouts, write_rollouts
+
+    adapter, tokenizer = _load_adapter_and_tok(args)
+    tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
+    splits = [s.strip() for s in args.splits.split(",") if s.strip()]
+
+    cfg = RolloutConfig(
+        batch_size=args.batch_size,
+        draft_nfes=args.draft_nfes,
+        max_prompt_tokens=args.max_prompt_tokens,
+        max_new_tokens=args.max_new_tokens,
+        max_draft_tokens=args.max_draft_tokens,
+        span_len=args.span_len,
+        block_length=args.block_length,
+        temperature=args.temperature,
+        run_counterfactual=not args.no_counterfactual,
+        counterfactual_regen_steps=args.cf_steps,
+        timeout_s=args.timeout_s,
+        seed=args.seed,
+    )
+
+    counts: dict[str, dict[str, int]] = {}
+    for split in splits:
+        split_records = []
+        for task in tasks:
+            path = args.data_dir / task / f"{split}.jsonl"
+            if not path.is_file():
+                continue
+            limit = args.max_train if split == "train" else args.max_val
+            examples = read_jsonl(path, limit=limit)
+            recs = collect_rollouts(
+                adapter,
+                tokenizer,
+                examples,
+                config=cfg,
+                progress_fn=lambda msg: print(msg, file=sys.stderr, flush=True),
+            )
+            split_records.extend(recs)
+        out_path = args.out_dir / f"{split}.jsonl"
+        write_rollouts(out_path, split_records)
+        counts[split] = {
+            "total": len(split_records),
+            "clean": sum(1 for r in split_records if r.label_source == "clean"),
+            "counterfactual": sum(1 for r in split_records if r.label_source == "counterfactual"),
+            "crb_ast": sum(1 for r in split_records if r.label_source == "crb_ast"),
+            "ambiguous_fail": sum(1 for r in split_records if r.label_source == "ambiguous_fail"),
+        }
+
+    print(json.dumps({"out_dir": str(args.out_dir), "counts": counts}, indent=2))
+    return 0
+
+
+def _cmd_detector_gate(args: argparse.Namespace) -> int:
+    from .detector import GateTrainConfig, read_rollouts, run_detector_gate
+
+    adapter, _ = _load_adapter_and_tok(args)
+    train_records = read_rollouts(args.rollouts_dir / "train.jsonl", limit=args.max_train)
+    val_records = read_rollouts(args.rollouts_dir / "val.jsonl", limit=args.max_val)
+
+    cfg = GateTrainConfig(
+        batch_size=args.batch_size,
+        epochs=args.epochs,
+        lr=args.lr,
+        mlp_hidden=args.mlp_hidden,
+        pooling=args.pooling,
+        seed=args.seed,
+    )
+    report = run_detector_gate(
+        adapter,
+        train_records,
+        val_records,
+        cfg=cfg,
+        out_dir=args.out_dir,
+    )
+    print(json.dumps(report, indent=2))
+    if args.strict_gate and not report["gate_passed"]:
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sv-t2m", description="SV-T2M CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -394,6 +501,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--strict-fp32", action="store_true")
     p_eval.add_argument("--out-dir", type=Path, required=True)
     p_eval.set_defaults(func=_cmd_eval_baselines)
+
+    p_col = sub.add_parser("collect-rollouts", help="Collect on-policy rollouts with CRB & counterfactual labels")
+    p_col.add_argument("--backbone", default="tiny", choices=["tiny", "llada"])
+    p_col.add_argument("--model-dir", type=Path, default=None)
+    p_col.add_argument("--data-dir", type=Path, required=True)
+    p_col.add_argument("--tasks", default="crb,countdown,gsm8k")
+    p_col.add_argument("--splits", default="train,val")
+    p_col.add_argument("--max-train", type=int, default=None)
+    p_col.add_argument("--max-val", type=int, default=None)
+    p_col.add_argument("--batch-size", type=int, default=4)
+    p_col.add_argument("--draft-nfes", type=int, default=32)
+    p_col.add_argument("--max-prompt-tokens", type=int, default=384)
+    p_col.add_argument("--max-new-tokens", type=int, default=128)
+    p_col.add_argument("--max-draft-tokens", type=int, default=384)
+    p_col.add_argument("--span-len", type=int, default=16)
+    p_col.add_argument("--block-length", type=int, default=32)
+    p_col.add_argument("--temperature", type=float, default=0.0)
+    p_col.add_argument("--cf-steps", type=int, default=8)
+    p_col.add_argument("--no-counterfactual", action="store_true")
+    p_col.add_argument("--timeout-s", type=float, default=5.0)
+    p_col.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
+    p_col.add_argument("--dtype", default="float32", choices=["float32", "float64", "bfloat16", "float16"])
+    p_col.add_argument("--seed", type=int, default=0)
+    p_col.add_argument("--strict-fp32", action="store_true")
+    p_col.add_argument("--out-dir", type=Path, required=True)
+    p_col.set_defaults(func=_cmd_collect_rollouts)
+
+    p_gate = sub.add_parser("detector-gate", help="Train g_m & PRISM on rollouts and run Stage 3 gate")
+    p_gate.add_argument("--backbone", default="tiny", choices=["tiny", "llada"])
+    p_gate.add_argument("--model-dir", type=Path, default=None)
+    p_gate.add_argument("--rollouts-dir", type=Path, required=True)
+    p_gate.add_argument("--max-train", type=int, default=None)
+    p_gate.add_argument("--max-val", type=int, default=None)
+    p_gate.add_argument("--batch-size", type=int, default=4)
+    p_gate.add_argument("--epochs", type=int, default=15)
+    p_gate.add_argument("--lr", type=float, default=1e-3)
+    p_gate.add_argument("--mlp-hidden", type=int, default=256)
+    p_gate.add_argument("--pooling", default="mean_max", choices=["mean", "mean_max"])
+    p_gate.add_argument("--strict-gate", action="store_true")
+    p_gate.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
+    p_gate.add_argument("--dtype", default="float32", choices=["float32", "float64", "bfloat16", "float16"])
+    p_gate.add_argument("--seed", type=int, default=0)
+    p_gate.add_argument("--strict-fp32", action="store_true")
+    p_gate.add_argument("--out-dir", type=Path, required=True)
+    p_gate.set_defaults(func=_cmd_detector_gate)
 
     return parser
 
