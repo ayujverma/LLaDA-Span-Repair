@@ -1,4 +1,4 @@
-"""CLI entrypoint for SV-T2M checks, sampling smoke tests, and diagnostics."""
+"""CLI entrypoint for SV-T2M checks, data preparation, sampling, and baseline evaluation."""
 
 from __future__ import annotations
 
@@ -9,30 +9,22 @@ import time
 from pathlib import Path
 from typing import Sequence
 
-import torch
-
-from .env import DTYPES, environment_report, memory_snapshot, resolve_device, synchronize
-from .meter import ForwardMeter
-from .models.contract import MDMBatch
-from .models.llada import build_llada_adapter
-from .models.tiny_mdm import build_tiny_adapter
-from .sampling import (
-    OrdinaryConfig,
-    OrdinarySampler,
-    ReMDMConfSampler,
-    ReMDMConfig,
-    SpanT2MConfig,
-    SpanT2MSampler,
-)
-
 
 def _cmd_env_report(args: argparse.Namespace) -> int:
+    from .env import environment_report, resolve_device
+
     device = resolve_device(args.device, strict_fp32=args.strict_fp32)
     print(json.dumps(environment_report(device), indent=2))
     return 0
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    import torch
+
+    from .env import DTYPES, memory_snapshot, resolve_device, synchronize
+    from .meter import ForwardMeter
+    from .models.tiny_mdm import build_tiny_adapter
+
     device = resolve_device(args.device, strict_fp32=args.strict_fp32)
     dtype = DTYPES[args.dtype]
     adapter = build_tiny_adapter(
@@ -87,8 +79,12 @@ def _build_smoke_batch(
     prompt_ids: list[int],
     max_new_tokens: int,
     mask_token_id: int,
-    device: torch.device,
-) -> MDMBatch:
+    device,
+):
+    import torch
+
+    from .models.contract import MDMBatch
+
     prompt_len = len(prompt_ids)
     total_len = prompt_len + max_new_tokens
     input_ids = torch.full((1, total_len), mask_token_id, dtype=torch.long, device=device)
@@ -107,6 +103,21 @@ def _build_smoke_batch(
 
 
 def _cmd_sample_smoke(args: argparse.Namespace) -> int:
+    import torch
+
+    from .env import DTYPES, memory_snapshot, resolve_device, synchronize
+    from .meter import ForwardMeter
+    from .models.llada import build_llada_adapter
+    from .models.tiny_mdm import build_tiny_adapter
+    from .sampling import (
+        OrdinaryConfig,
+        OrdinarySampler,
+        ReMDMConfSampler,
+        ReMDMConfig,
+        SpanT2MConfig,
+        SpanT2MSampler,
+    )
+
     t0 = time.perf_counter()
     device = resolve_device(args.device, strict_fp32=args.strict_fp32)
     dtype = DTYPES[args.dtype]
@@ -221,6 +232,102 @@ def _cmd_sample_smoke(args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
+def _cmd_prepare_data(args: argparse.Namespace) -> int:
+    from .data.prepare import prepare_all_datasets
+
+    prepare_all_datasets(
+        raw_dir=args.raw_dir,
+        out_dir=args.out_dir,
+        seed=args.seed,
+        crb_max_per_source=args.crb_max_per_source,
+        countdown_train=args.countdown_train,
+        countdown_val=args.countdown_val,
+        countdown_test=args.countdown_test,
+    )
+    return 0
+
+
+class _TinyCharTokenizer:
+    """Minimal byte-level tokenizer used only with --backbone tiny for local tests."""
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [b % 1000 for b in text.encode("utf-8")]
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+        return bytes(i % 128 for i in ids).decode("ascii", errors="replace")
+
+
+def _cmd_eval_baselines(args: argparse.Namespace) -> int:
+    from .data.schema import read_jsonl
+    from .env import DTYPES, resolve_device
+    from .eval import EvalConfig, evaluate_benchmark
+    from .models.llada import build_llada_adapter
+    from .models.tiny_mdm import build_tiny_adapter
+
+    t0 = time.perf_counter()
+    device = resolve_device(args.device, strict_fp32=args.strict_fp32)
+    dtype = DTYPES[args.dtype]
+
+    if args.backbone == "tiny":
+        adapter = build_tiny_adapter(seed=args.seed, dtype=dtype, device=device)
+        tokenizer = _TinyCharTokenizer()
+    else:
+        if args.model_dir is None:
+            raise ValueError("--model-dir is required when --backbone llada")
+        print(f"[eval-baselines] loading {args.model_dir} onto {device} ({args.dtype})...", file=sys.stderr, flush=True)
+        adapter, tokenizer = build_llada_adapter(
+            args.model_dir,
+            device=device,
+            dtype=dtype,
+            use_lora=False,
+            gradient_checkpointing=False,
+            local_files_only=True,
+        )
+        print(f"[eval-baselines] loaded model in {time.perf_counter() - t0:.2f}s", file=sys.stderr, flush=True)
+
+    tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
+    samplers = [s.strip() for s in args.samplers.split(",") if s.strip()]
+    budgets = [int(b.strip()) for b in args.budgets.split(",") if b.strip()]
+    eval_cfg = EvalConfig(
+        batch_size=args.batch_size,
+        max_prompt_tokens=args.max_prompt_tokens,
+        max_new_tokens=args.max_new_tokens,
+        span_len=args.span_len,
+        block_length=args.block_length,
+        temperature=args.temperature,
+        remask_k=args.remask_k,
+        timeout_s=args.timeout_s,
+        seed=args.seed,
+    )
+
+    summaries: list[dict] = []
+    for task in tasks:
+        data_file = args.data_dir / task / f"{args.split}.jsonl"
+        if not data_file.is_file():
+            raise FileNotFoundError(f"Missing dataset split: {data_file}")
+        examples = read_jsonl(data_file, limit=args.max_examples)
+        for sampler_name in samplers:
+            for budget in budgets:
+                run_dir = args.out_dir / task / sampler_name / f"B{budget}"
+                summary = evaluate_benchmark(
+                    adapter,
+                    tokenizer,
+                    examples,
+                    sampler_name=sampler_name,
+                    budget=budget,
+                    config=eval_cfg,
+                    out_dir=run_dir,
+                    progress_fn=lambda msg: print(msg, file=sys.stderr, flush=True),
+                )
+                summaries.append(summary)
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    agg_path = args.out_dir / "summaries.json"
+    agg_path.write_text(json.dumps(summaries, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summaries, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sv-t2m", description="SV-T2M CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -232,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", help="Run tiny-MDM forward/sliced-CE/backward sanity check")
     p_doc.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
-    p_doc.add_argument("--dtype", default="float32", choices=sorted(DTYPES.keys()))
+    p_doc.add_argument("--dtype", default="float32", choices=["float32", "float64", "bfloat16", "float16"])
     p_doc.add_argument("--seed", type=int, default=0)
     p_doc.add_argument("--gradient-checkpointing", action="store_true")
     p_doc.add_argument("--strict-fp32", action="store_true")
@@ -242,7 +349,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_smp.add_argument("--backbone", default="tiny", choices=["tiny", "llada"])
     p_smp.add_argument("--model-dir", type=Path, default=None)
     p_smp.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
-    p_smp.add_argument("--dtype", default="float32", choices=sorted(DTYPES.keys()))
+    p_smp.add_argument("--dtype", default="float32", choices=["float32", "float64", "bfloat16", "float16"])
     p_smp.add_argument("--seed", type=int, default=0)
     p_smp.add_argument("--budget", type=int, default=16)
     p_smp.add_argument("--max-new-tokens", type=int, default=32)
@@ -251,6 +358,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_smp.add_argument("--prompt", default="Write a Python function is_prime(n) returning True if n is prime.")
     p_smp.add_argument("--strict-fp32", action="store_true")
     p_smp.set_defaults(func=_cmd_sample_smoke)
+
+    p_prep = sub.add_parser("prepare-data", help="Build offline JSONL datasets and SHA256 manifest")
+    p_prep.add_argument("--raw-dir", type=Path, required=True)
+    p_prep.add_argument("--out-dir", type=Path, required=True)
+    p_prep.add_argument("--seed", type=int, default=2026)
+    p_prep.add_argument("--crb-max-per-source", type=int, default=1)
+    p_prep.add_argument("--countdown-train", type=int, default=1000)
+    p_prep.add_argument("--countdown-val", type=int, default=200)
+    p_prep.add_argument("--countdown-test", type=int, default=300)
+    p_prep.set_defaults(func=_cmd_prepare_data)
+
+    p_eval = sub.add_parser("eval-baselines", help="Run NFE-matched baseline curves on benchmarks")
+    p_eval.add_argument("--backbone", default="tiny", choices=["tiny", "llada"])
+    p_eval.add_argument("--model-dir", type=Path, default=None)
+    p_eval.add_argument("--data-dir", type=Path, required=True)
+    p_eval.add_argument("--tasks", default="crb,humaneval_plus,mbpp_plus,countdown,gsm8k")
+    p_eval.add_argument("--split", default="test")
+    p_eval.add_argument("--samplers", default="ordinary,remdm_conf,span_t2m")
+    p_eval.add_argument("--budgets", default="16,32,64")
+    p_eval.add_argument("--max-examples", type=int, default=None)
+    p_eval.add_argument("--batch-size", type=int, default=4)
+    p_eval.add_argument("--max-prompt-tokens", type=int, default=384)
+    p_eval.add_argument("--max-new-tokens", type=int, default=128)
+    p_eval.add_argument("--span-len", type=int, default=16)
+    p_eval.add_argument("--block-length", type=int, default=32)
+    p_eval.add_argument("--remask-k", type=int, default=8)
+    p_eval.add_argument("--temperature", type=float, default=0.0)
+    p_eval.add_argument("--timeout-s", type=float, default=5.0)
+    p_eval.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
+    p_eval.add_argument("--dtype", default="float32", choices=["float32", "float64", "bfloat16", "float16"])
+    p_eval.add_argument("--seed", type=int, default=0)
+    p_eval.add_argument("--strict-fp32", action="store_true")
+    p_eval.add_argument("--out-dir", type=Path, required=True)
+    p_eval.set_defaults(func=_cmd_eval_baselines)
+
     return parser
 
 
