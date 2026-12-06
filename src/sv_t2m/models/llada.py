@@ -293,12 +293,17 @@ def build_llada_adapter(
     lora_r: int = 16,
     lora_alpha: int | None = None,
     lora_dropout: float = 0.0,
+    lora_adapter_dir: str | Path | None = None,
     gradient_checkpointing: bool = True,
     local_files_only: bool = True,
     mask_token_id: int | None = None,
 ):
-    """Load LLaDA-8B-Instruct + tokenizer and wrap in ``MDMAdapter``."""
-    from peft import LoraConfig, TaskType, get_peft_model
+    """Load LLaDA-8B-Instruct + tokenizer and wrap in ``MDMAdapter``.
+
+    If ``lora_adapter_dir`` is provided, loads saved PEFT LoRA weights from disk
+    (using ``is_trainable=use_lora``) instead of initializing a fresh LoRA adapter.
+    """
+    from peft import LoraConfig, PeftModel, TaskType, get_peft_model
     from transformers import AutoTokenizer
 
     model_path = str(model_dir)
@@ -322,7 +327,15 @@ def build_llada_adapter(
 
     lora_targets: list[str] = []
     lora_excluded: list[str] = []
-    if use_lora:
+    loaded_adapter_dir = str(lora_adapter_dir) if lora_adapter_dir is not None else None
+    if loaded_adapter_dir is not None:
+        model = PeftModel.from_pretrained(
+            model,
+            loaded_adapter_dir,
+            is_trainable=use_lora,
+            local_files_only=local_files_only,
+        )
+    elif use_lora:
         base_head = get_llada_lm_head(model)
         lora_targets, lora_excluded = detect_lora_targets(model, base_head)
         lora_cfg = LoraConfig(
@@ -345,7 +358,8 @@ def build_llada_adapter(
             "backbone": "llada-8b-instruct",
             "model_dir": model_path,
             "dtype": str(dtype),
-            "use_lora": use_lora,
+            "use_lora": bool(use_lora or loaded_adapter_dir is not None),
+            "lora_adapter_dir": loaded_adapter_dir,
             "lora_r": lora_r if use_lora else 0,
             "lora_targets": lora_targets,
             "lora_excluded": lora_excluded,

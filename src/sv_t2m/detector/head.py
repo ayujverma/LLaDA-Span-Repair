@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Sequence
 
 import torch
@@ -269,3 +270,34 @@ class PRISMTokenProbe(nn.Module):
                 row_scores.append(sl.max() if self.pooling == "max" else sl.mean())
             scores.append(torch.stack(row_scores))
         return scores
+
+
+def load_span_detector(
+    path: str | Path,
+    *,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> SpanDetectorHead:
+    """Load a saved ``SpanDetectorHead`` checkpoint from Stage 3 or Stage 4."""
+    payload = torch.load(Path(path), map_location=device, weights_only=True)
+    head = SpanDetectorHead(SpanDetectorConfig(**payload["config"]))
+    head.load_state_dict(payload["state_dict"])
+    return head.to(device=device, dtype=dtype).eval()
+
+
+def load_prism_probe(
+    path: str | Path,
+    *,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+    pooling: str = "max",
+) -> PRISMTokenProbe:
+    """Load a saved ``PRISMTokenProbe`` checkpoint from Stage 3."""
+    payload = torch.load(Path(path), map_location=device, weights_only=True)
+    probe = PRISMTokenProbe(
+        hidden_size=int(payload["hidden_size"]),
+        mlp_hidden=int(payload.get("mlp_hidden", 128)),
+        pooling=pooling,
+    )
+    probe.load_state_dict(payload["state_dict"])
+    return probe.to(device=device, dtype=dtype).eval()

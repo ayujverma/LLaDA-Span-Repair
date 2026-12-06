@@ -13,6 +13,8 @@ from .head import (
     SpanDetectorConfig,
     SpanDetectorHead,
     draft_error_probability,
+    load_prism_probe,
+    load_span_detector,
     span_bce_loss,
 )
 from .metrics import compute_auroc, compute_span_hit_at_1, evaluate_detector_scores
@@ -40,6 +42,8 @@ __all__ = [
     "evaluate_detector_scores",
     "evaluate_probes_on_features",
     "extract_rollout_features",
+    "load_prism_probe",
+    "load_span_detector",
     "map_bug_to_token_labels",
     "read_rollouts",
     "run_detector_gate",
