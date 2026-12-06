@@ -10,7 +10,6 @@ Verifies the mandatory 40 GB A100 memory budget rules before Stage 1+ runs:
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 import os
 import sys
@@ -20,146 +19,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sv_t2m.models.llada import (
+    detect_lora_targets,
+    enable_llada_activation_checkpointing,
+    get_llada_lm_head,
+    load_llada_raw_model,
+    patch_llada_for_transformers_v5,
+    LLaDABackbone,
+)
 
-def _patch_llada_for_transformers_v5(model_cls: type) -> None:
-    """Apply in-memory compatibility fixes for pre-v5 LLaDA remote code on transformers 5.x."""
-    if not hasattr(model_cls, "all_tied_weights_keys"):
-        model_cls.all_tied_weights_keys = {}  # type: ignore[attr-defined]
-
-    if not getattr(model_cls, "_sv_t2m_init_patched", False):
-        orig_init = model_cls.__init__
-
-        def _patched_init(self, *args, **kwargs):
-            orig_init(self, *args, **kwargs)
-            if not hasattr(self, "all_tied_weights_keys"):
-                if hasattr(self, "get_expanded_tied_weights_keys"):
-                    try:
-                        self.all_tied_weights_keys = self.get_expanded_tied_weights_keys(all_submodels=False)
-                    except Exception:
-                        self.all_tied_weights_keys = {}
-                else:
-                    self.all_tied_weights_keys = {}
-
-        model_cls.__init__ = _patched_init  # type: ignore[method-assign]
-        model_cls._sv_t2m_init_patched = True  # type: ignore[attr-defined]
-
-    if hasattr(model_cls, "tie_weights") and not getattr(model_cls, "_sv_t2m_tie_patched", False):
-        sig = inspect.signature(model_cls.tie_weights)
-        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        if not accepts_kwargs and "missing_keys" not in sig.parameters:
-            orig_tie = model_cls.tie_weights
-
-            def _patched_tie_weights(self, missing_keys=None, recompute_mapping=True, **kwargs):
-                return orig_tie(self)
-
-            model_cls.tie_weights = _patched_tie_weights  # type: ignore[method-assign]
-        model_cls._sv_t2m_tie_patched = True  # type: ignore[attr-defined]
-
-
-def _load_llada_model(model_dir: Path, device: torch.device) -> nn.Module:
-    from transformers import AutoConfig, AutoModelForCausalLM
-    from transformers.dynamic_module_utils import get_class_from_dynamic_module
-
-    config = AutoConfig.from_pretrained(str(model_dir), local_files_only=True, trust_remote_code=True)
-    auto_map = getattr(config, "auto_map", {}) or {}
-    class_ref = auto_map.get("AutoModelForCausalLM") or auto_map.get("AutoModel")
-    if class_ref is not None:
-        model_cls = get_class_from_dynamic_module(class_ref, str(model_dir), local_files_only=True)
-        _patch_llada_for_transformers_v5(model_cls)
-        model = model_cls.from_pretrained(
-            str(model_dir),
-            config=config,
-            local_files_only=True,
-            dtype=torch.bfloat16,
-        )
-    else:
-        model = AutoModelForCausalLM.from_pretrained(
-            str(model_dir),
-            config=config,
-            local_files_only=True,
-            trust_remote_code=True,
-            dtype=torch.bfloat16,
-        )
-    return model.to(device)
-
-
-def _enable_llada_activation_checkpointing(model: nn.Module) -> str:
-    """Enable activation checkpointing and input grads on LLaDA or standard HF models."""
-    base = model.get_base_model() if hasattr(model, "get_base_model") else model
-    inner = getattr(base, "model", base)
-    mode = "none"
-    if hasattr(inner, "set_activation_checkpointing"):
-        inner.set_activation_checkpointing("whole_layer")
-        mode = "llada:whole_layer"
-    elif getattr(base, "supports_gradient_checkpointing", False):
-        base.gradient_checkpointing_enable()
-        mode = "hf:gradient_checkpointing"
-    else:
-        raise RuntimeError(f"Model {type(base).__name__} has neither set_activation_checkpointing nor HF checkpointing")
-
-    # Ensure inputs into the first checkpointed block require grad when base weights are frozen.
-    if hasattr(base, "enable_input_require_grads"):
-        try:
-            base.enable_input_require_grads()
-            return mode
-        except Exception:
-            pass
-    wte = None
-    if hasattr(inner, "transformer") and hasattr(inner.transformer, "wte"):
-        wte = inner.transformer.wte
-    elif hasattr(base, "get_input_embeddings"):
-        wte = base.get_input_embeddings()
-    if wte is None:
-        raise RuntimeError("Could not locate input embedding layer to enable input grads")
-
-    def _make_inputs_require_grad(_module, _args, output):
-        if isinstance(output, torch.Tensor) and output.is_floating_point():
-            output.requires_grad_(True)
-
-    wte.register_forward_hook(_make_inputs_require_grad)
-    return mode
-
-
-def _get_lm_head(model: nn.Module) -> nn.Module:
-    base = model.get_base_model() if hasattr(model, "get_base_model") else model
-    if hasattr(base, "model") and hasattr(base.model, "transformer") and hasattr(base.model.transformer, "ff_out"):
-        return base.model.transformer.ff_out
-    if hasattr(base, "transformer") and hasattr(base.transformer, "ff_out"):
-        return base.transformer.ff_out
-    if hasattr(base, "lm_head"):
-        return base.lm_head
-    if hasattr(base, "get_output_embeddings") and base.get_output_embeddings() is not None:
-        return base.get_output_embeddings()
-    raise RuntimeError("Could not locate output lm_head / ff_out on LLaDA model")
-
-
-def _detect_lora_targets(model: nn.Module, lm_head: nn.Module) -> tuple[list[str], list[str]]:
-    """Infer attention/MLP linear projection leaf names and exclude the output vocab head."""
-    candidate_names = {
-        "q_proj",
-        "k_proj",
-        "v_proj",
-        "o_proj",
-        "attn_out",
-        "gate_proj",
-        "up_proj",
-        "down_proj",
-        "ff_proj",
-        "ff_out",
-    }
-    found: set[str] = set()
-    exclude: list[str] = []
-    for name, mod in model.named_modules():
-        if mod is lm_head:
-            exclude.append(name)
-            continue
-        if isinstance(mod, nn.Linear):
-            leaf = name.rsplit(".", 1)[-1]
-            if leaf in candidate_names:
-                found.add(leaf)
-    if not found:
-        raise RuntimeError("Could not detect any LLaDA attention/MLP Linear target modules for LoRA")
-    return sorted(found), exclude
+# Re-export helper names used by unit tests.
+_patch_llada_for_transformers_v5 = patch_llada_for_transformers_v5
+_get_lm_head = get_llada_lm_head
+_detect_lora_targets = detect_lora_targets
 
 
 def _extract_backbone_hidden(
@@ -168,23 +40,9 @@ def _extract_backbone_hidden(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """Run transformer trunk WITHOUT materializing full [B, L, V] logits on lm_head."""
-    captured: dict[str, torch.Tensor] = {}
-
-    def _capture_and_skip(_module: nn.Module, args: tuple[torch.Tensor, ...]):
-        hidden = args[0]
-        captured["hidden"] = hidden
-        return (hidden[:, :0, :], *args[1:])
-
-    handle = lm_head.register_forward_pre_hook(_capture_and_skip)
-    try:
-        _ = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-    finally:
-        handle.remove()
-
-    if "hidden" not in captured:
-        raise RuntimeError("forward_pre_hook on output head did not capture hidden states")
-    return captured["hidden"]
+    backbone = LLaDABackbone(model)
+    backbone.lm_head = lm_head
+    return backbone.forward_hidden(input_ids, attention_mask=attention_mask)
 
 
 def run_vram_gate(
@@ -207,11 +65,11 @@ def run_vram_gate(
     _ = torch.empty(0, device=device)
     torch.cuda.reset_peak_memory_stats(device)
 
-    model = _load_llada_model(model_dir, device)
-    ckpt_mode = _enable_llada_activation_checkpointing(model)
+    model = load_llada_raw_model(model_dir, device=device, dtype=torch.bfloat16, local_files_only=True)
+    ckpt_mode = enable_llada_activation_checkpointing(model, enabled=True)
 
-    base_lm_head = _get_lm_head(model)
-    targets, exclude = _detect_lora_targets(model, base_lm_head)
+    base_lm_head = get_llada_lm_head(model)
+    targets, exclude = detect_lora_targets(model, base_lm_head)
     lora_cfg = LoraConfig(
         r=lora_r,
         lora_alpha=lora_r * 2,
@@ -224,9 +82,9 @@ def run_vram_gate(
     model = get_peft_model(model, lora_cfg)
     model.train()
 
-    lm_head = _get_lm_head(model)
-    hidden_size = int(getattr(model.config, "hidden_size", getattr(model.config, "d_model")))
-    vocab_size = int(model.config.vocab_size)
+    backbone = LLaDABackbone(model)
+    hidden_size = backbone.hidden_size
+    vocab_size = backbone.vocab_size
     span_head = nn.Sequential(
         nn.Linear(hidden_size, 256),
         nn.GELU(),
@@ -244,7 +102,7 @@ def run_vram_gate(
 
     # Pass 1: no_grad rollout + span head pooling check (zero autograd graph held).
     with torch.no_grad():
-        h_draft = _extract_backbone_hidden(model, lm_head, input_ids, attn_mask)
+        h_draft = backbone.forward_hidden(input_ids, attn_mask)
         span_pooled = h_draft.view(micro_batch, seq_len // 16, 16, hidden_size).mean(dim=2).float()
         span_logits = span_head(span_pooled).squeeze(-1)
         _ = torch.sigmoid(span_logits)
@@ -252,9 +110,9 @@ def run_vram_gate(
 
     # Pass 2: sequential repair backward with sliced lm_head on masked positions ONLY.
     optimizer.zero_grad(set_to_none=True)
-    h_rep = _extract_backbone_hidden(model, lm_head, input_ids, attn_mask)
+    h_rep = backbone.forward_hidden(input_ids, attn_mask)
     sel_hidden = h_rep[loss_mask]
-    sel_logits = lm_head(sel_hidden)
+    sel_logits = backbone.project_hidden(sel_hidden)
     loss_rep = F.cross_entropy(sel_logits.float(), targets_ids[loss_mask])
     loss_rep.backward()
     lora_grad_nonzero = any(
@@ -266,7 +124,7 @@ def run_vram_gate(
         raise RuntimeError("LoRA parameters received zero gradients after Pass 2 backward")
 
     # Pass 3: decoupled detector backward after graph 2 is freed.
-    h_det = _extract_backbone_hidden(model, lm_head, input_ids, attn_mask)
+    h_det = backbone.forward_hidden(input_ids, attn_mask)
     det_pooled = h_det.view(micro_batch, seq_len // 16, 16, hidden_size).mean(dim=2).float()
     det_logits = span_head(det_pooled).squeeze(-1)
     det_targets = torch.zeros_like(det_logits)
