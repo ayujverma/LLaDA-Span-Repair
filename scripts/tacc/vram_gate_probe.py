@@ -20,8 +20,22 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def _detect_lora_targets(model: nn.Module) -> list[str]:
-    """Infer attention/MLP linear projection leaf names without touching lm_head/embeddings."""
+def _get_lm_head(model: nn.Module) -> nn.Module:
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    # LLaDAModelLM -> model (LLaDAModel) -> transformer.ff_out
+    if hasattr(base, "model") and hasattr(base.model, "transformer") and hasattr(base.model.transformer, "ff_out"):
+        return base.model.transformer.ff_out
+    if hasattr(base, "transformer") and hasattr(base.transformer, "ff_out"):
+        return base.transformer.ff_out
+    if hasattr(base, "lm_head"):
+        return base.lm_head
+    if hasattr(base, "get_output_embeddings") and base.get_output_embeddings() is not None:
+        return base.get_output_embeddings()
+    raise RuntimeError("Could not locate output lm_head / ff_out on LLaDA model")
+
+
+def _detect_lora_targets(model: nn.Module, lm_head: nn.Module) -> tuple[list[str], list[str]]:
+    """Infer attention/MLP linear projection leaf names and exclude the output vocab head."""
     candidate_names = {
         "q_proj",
         "k_proj",
@@ -34,36 +48,48 @@ def _detect_lora_targets(model: nn.Module) -> list[str]:
         "ff_proj",
         "ff_out",
     }
-    found = set()
+    found: set[str] = set()
+    exclude: list[str] = []
     for name, mod in model.named_modules():
+        if mod is lm_head:
+            exclude.append(name)
+            continue
         if isinstance(mod, nn.Linear):
             leaf = name.rsplit(".", 1)[-1]
             if leaf in candidate_names:
                 found.add(leaf)
     if not found:
         raise RuntimeError("Could not detect any LLaDA attention/MLP Linear target modules for LoRA")
-    return sorted(found)
+    return sorted(found), exclude
 
 
-def _extract_backbone_hidden(model: nn.Module, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-    """Run transformer trunk WITHOUT invoking lm_head on all [B, L] positions."""
-    base = model.get_base_model() if hasattr(model, "get_base_model") else model
-    # LLaDA / LLaMA style: base.model is the transformer trunk returning last_hidden_state.
-    if hasattr(base, "model") and hasattr(base, "lm_head"):
-        out = base.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-        return out[0] if isinstance(out, tuple) else out.last_hidden_state
-    # Fallback: ask forward for hidden_states without projecting if supported.
-    out = base(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True, use_cache=False)
-    return out.hidden_states[-1]
+def _extract_backbone_hidden(
+    model: nn.Module,
+    lm_head: nn.Module,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Run transformer trunk WITHOUT materializing full [B, L, V] logits on lm_head.
 
+    Uses a temporary forward_pre_hook on lm_head to capture the live pre-head hidden
+    states [B, L, D] and feed a 0-token slice [B, 0, D] into lm_head.
+    """
+    captured: dict[str, torch.Tensor] = {}
 
-def _get_lm_head(model: nn.Module) -> nn.Module:
-    base = model.get_base_model() if hasattr(model, "get_base_model") else model
-    if hasattr(base, "lm_head"):
-        return base.lm_head
-    if hasattr(base, "get_output_embeddings") and base.get_output_embeddings() is not None:
-        return base.get_output_embeddings()
-    raise RuntimeError("Could not locate lm_head on LLaDA model")
+    def _capture_and_skip(_module: nn.Module, args: tuple[torch.Tensor, ...]):
+        hidden = args[0]
+        captured["hidden"] = hidden
+        return (hidden[:, :0, :], *args[1:])
+
+    handle = lm_head.register_forward_pre_hook(_capture_and_skip)
+    try:
+        _ = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+    finally:
+        handle.remove()
+
+    if "hidden" not in captured:
+        raise RuntimeError("forward_pre_hook on output head did not capture hidden states")
+    return captured["hidden"]
 
 
 def run_vram_gate(
@@ -81,7 +107,10 @@ def run_vram_gate(
     if not torch.cuda.is_available():
         raise RuntimeError("vram_gate_probe requires a CUDA GPU")
 
+    torch.cuda.init()
+    torch.cuda.set_device(0)
     device = torch.device("cuda:0")
+    _ = torch.empty(0, device=device)
     torch.cuda.reset_peak_memory_stats(device)
 
     model = AutoModelForCausalLM.from_pretrained(
@@ -94,11 +123,13 @@ def run_vram_gate(
     if hasattr(model, "enable_input_require_grads"):
         model.enable_input_require_grads()
 
-    targets = _detect_lora_targets(model)
+    base_lm_head = _get_lm_head(model)
+    targets, exclude = _detect_lora_targets(model, base_lm_head)
     lora_cfg = LoraConfig(
         r=lora_r,
         lora_alpha=lora_r * 2,
         target_modules=targets,
+        exclude_modules=exclude or None,
         lora_dropout=0.0,
         bias="none",
         task_type=TaskType.CAUSAL_LM,
@@ -106,7 +137,8 @@ def run_vram_gate(
     model = get_peft_model(model, lora_cfg)
     model.train()
 
-    hidden_size = int(model.config.hidden_size)
+    lm_head = _get_lm_head(model)
+    hidden_size = int(getattr(model.config, "hidden_size", getattr(model.config, "d_model")))
     vocab_size = int(model.config.vocab_size)
     span_head = nn.Sequential(
         nn.Linear(hidden_size, 256),
@@ -117,7 +149,6 @@ def run_vram_gate(
     trainable_params = [p for p in model.parameters() if p.requires_grad] + list(span_head.parameters())
     optimizer = torch.optim.AdamW(trainable_params, lr=1e-4)
 
-    lm_head = _get_lm_head(model)
     input_ids = torch.randint(0, vocab_size, (micro_batch, seq_len), device=device)
     targets_ids = torch.randint(0, vocab_size, (micro_batch, seq_len), device=device)
     attn_mask = torch.ones((micro_batch, seq_len), dtype=torch.bool, device=device)
@@ -126,7 +157,7 @@ def run_vram_gate(
 
     # Pass 1: no_grad rollout + span head pooling check (zero autograd graph held).
     with torch.no_grad():
-        h_draft = _extract_backbone_hidden(model, input_ids, attn_mask)
+        h_draft = _extract_backbone_hidden(model, lm_head, input_ids, attn_mask)
         span_pooled = h_draft.view(micro_batch, seq_len // 16, 16, hidden_size).mean(dim=2).float()
         span_logits = span_head(span_pooled).squeeze(-1)
         _ = torch.sigmoid(span_logits)
@@ -134,14 +165,14 @@ def run_vram_gate(
 
     # Pass 2: sequential repair backward with sliced lm_head on masked positions ONLY.
     optimizer.zero_grad(set_to_none=True)
-    h_rep = _extract_backbone_hidden(model, input_ids, attn_mask)
+    h_rep = _extract_backbone_hidden(model, lm_head, input_ids, attn_mask)
     sel_hidden = h_rep[loss_mask]
     sel_logits = lm_head(sel_hidden)
     loss_rep = F.cross_entropy(sel_logits.float(), targets_ids[loss_mask])
     loss_rep.backward()
 
-    # Pass 3 (optional decoupled detector backward after graph 2 is freed).
-    h_det = _extract_backbone_hidden(model, input_ids, attn_mask)
+    # Pass 3: decoupled detector backward after graph 2 is freed.
+    h_det = _extract_backbone_hidden(model, lm_head, input_ids, attn_mask)
     det_pooled = h_det.view(micro_batch, seq_len // 16, 16, hidden_size).mean(dim=2).float()
     det_logits = span_head(det_pooled).squeeze(-1)
     det_targets = torch.zeros_like(det_logits)
@@ -164,6 +195,7 @@ def run_vram_gate(
         "micro_batch": micro_batch,
         "lora_r": lora_r,
         "lora_targets": targets,
+        "lora_excluded": exclude,
         "hidden_size": hidden_size,
         "vocab_size": vocab_size,
         "trainable_param_count": sum(p.numel() for p in trainable_params),
