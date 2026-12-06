@@ -4,11 +4,11 @@
 #SBATCH -p gpu-a100
 #SBATCH -N 1
 #SBATCH -n 1
-#SBATCH -t 00:05:00
+#SBATCH -t 00:15:00
 #SBATCH -o runs/slurm/%x-%j.out
 #SBATCH --no-requeue
 #
-# RUNS ON: Lonestar6 gpu-a100 compute node (5-minute Stage 1 LLaDA-8B sampler smoke check).
+# RUNS ON: Lonestar6 gpu-a100 compute node (15-minute Stage 1 LLaDA-8B sampler smoke check).
 # Submit from $WORK/sv_t2m/repo:
 #   sbatch scripts/tacc/stage1_smoke.slurm
 
@@ -27,7 +27,7 @@ check_torch_gpu 2>&1 | tee -a "$OUT/gpu.txt"
 
 "$SV_T2M_PY" -m pytest -q -p no:cacheprovider 2>&1 | tee "$OUT/pytest.txt"
 
-"$SV_T2M_CLI" sample-smoke \
+PYTHONUNBUFFERED=1 "$SV_T2M_CLI" sample-smoke \
     --backbone llada \
     --model-dir "$SV_T2M_HF_MODEL" \
     --device cuda \
@@ -36,7 +36,9 @@ check_torch_gpu 2>&1 | tee -a "$OUT/gpu.txt"
     --max-new-tokens 64 \
     --span-len 16 \
     --block-length 32 \
-    2>&1 | tee "$OUT/sample_smoke.json"
+    > "$OUT/sample_smoke.json" 2> >(tee "$OUT/sample_smoke.stderr.log" >&2)
+
+cat "$OUT/sample_smoke.json"
 
 {
     date -u +%FT%TZ

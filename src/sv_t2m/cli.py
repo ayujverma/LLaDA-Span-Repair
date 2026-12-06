@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Sequence
 
@@ -106,6 +107,7 @@ def _build_smoke_batch(
 
 
 def _cmd_sample_smoke(args: argparse.Namespace) -> int:
+    t0 = time.perf_counter()
     device = resolve_device(args.device, strict_fp32=args.strict_fp32)
     dtype = DTYPES[args.dtype]
 
@@ -116,6 +118,7 @@ def _cmd_sample_smoke(args: argparse.Namespace) -> int:
     else:
         if args.model_dir is None:
             raise ValueError("--model-dir is required when --backbone llada")
+        print(f"[sample-smoke] loading {args.model_dir} onto {device} ({args.dtype})...", file=sys.stderr, flush=True)
         adapter, tokenizer = build_llada_adapter(
             args.model_dir,
             device=device,
@@ -124,6 +127,7 @@ def _cmd_sample_smoke(args: argparse.Namespace) -> int:
             gradient_checkpointing=False,
             local_files_only=True,
         )
+        print(f"[sample-smoke] loaded model in {time.perf_counter() - t0:.2f}s", file=sys.stderr, flush=True)
         if hasattr(tokenizer, "apply_chat_template"):
             try:
                 templated = tokenizer.apply_chat_template(
@@ -169,8 +173,17 @@ def _cmd_sample_smoke(args: argparse.Namespace) -> int:
     outputs: dict = {}
     all_ok = True
     for name, sampler in samplers.items():
+        ts = time.perf_counter()
+        print(f"[sample-smoke] running {name} (budget={budget})...", file=sys.stderr, flush=True)
         meter = ForwardMeter(budget=budget)
         res = sampler.sample(adapter, batch, meter=meter)
+        synchronize(device)
+        elapsed_s = time.perf_counter() - ts
+        print(
+            f"[sample-smoke] finished {name} in {elapsed_s:.2f}s (nfes={res.realized_nfes})",
+            file=sys.stderr,
+            flush=True,
+        )
         resp_ids = res.output_ids[0, len(prompt_ids) :]
         n_masks_left = int((resp_ids == adapter.tokens.mask_token_id).sum().item())
         prompt_preserved = bool(torch.equal(res.output_ids[0, : len(prompt_ids)], batch.input_ids[0, : len(prompt_ids)]))
@@ -178,6 +191,7 @@ def _cmd_sample_smoke(args: argparse.Namespace) -> int:
         all_ok = all_ok and ok
         entry = {
             "ok": ok,
+            "elapsed_s": round(elapsed_s, 3),
             "realized_nfes": res.realized_nfes,
             "draft_nfes": res.draft_nfes,
             "repair_nfes": res.repair_nfes,
