@@ -26,6 +26,7 @@ class SpanT2MConfig:
     top_k_spans: int = 1
     threshold: float | None = None
     regen_steps_per_round: int = 4
+    max_rounds: int | None = None
     zero_extra_nfe_score: bool = True
     temperature: float = 0.0
     remasking: str = "low_confidence"
@@ -83,7 +84,11 @@ class SpanT2MSampler:
 
         spans_per_row = partition_response_spans(batch.response_mask, cfg.span_len)
 
+        round_idx = 0
         while True:
+            if cfg.max_rounds is not None and round_idx >= cfg.max_rounds:
+                break
+            round_idx += 1
             remaining = cfg.total_budget - (draft_nfes + repair_nfes)
             if meter is not None and meter.remaining is not None:
                 remaining = min(remaining, meter.remaining)

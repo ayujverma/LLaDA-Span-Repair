@@ -19,6 +19,7 @@ class ReMDMConfig:
     remask_k: int = 4
     conf_threshold: float | None = None
     regen_steps_per_round: int = 1
+    max_rounds: int | None = None
     temperature: float = 0.0
     remasking: str = "low_confidence"
     block_length: int | None = None
@@ -67,7 +68,11 @@ class ReMDMConfSampler:
         mask_id = adapter.tokens.mask_token_id
 
         # Each repair round needs at least 1 scoring NFE + 1 regeneration NFE.
+        round_idx = 0
         while (draft_nfes + repair_nfes + 2) <= cfg.total_budget:
+            if cfg.max_rounds is not None and round_idx >= cfg.max_rounds:
+                break
+            round_idx += 1
             if meter is not None and not meter.can_afford(2):
                 break
 
