@@ -124,3 +124,37 @@ def test_llada_lora_excludes_output_ff_out_and_hook_skips_full_logits() -> None:
     # lora_B is zero-initialized, so on step 1 lora_B gets non-zero grads while lora_A grads start at 0.
     lora_b_grads = [g for n, g in lora_grads if "lora_B" in n]
     assert lora_b_grads and all(g is not None and g.abs().sum().item() > 0 for g in lora_b_grads)
+
+
+def test_transformers_v5_shim_fixes_legacy_pretrained_model(tmp_path: Path) -> None:
+    from transformers import PretrainedConfig, PreTrainedModel
+
+    class _LegacyConfig(PretrainedConfig):
+        model_type = "legacy_llada_mock"
+
+        def __init__(self, vocab_size: int = 32, hidden_size: int = 16, **kwargs):
+            super().__init__(**kwargs)
+            self.vocab_size = vocab_size
+            self.hidden_size = hidden_size
+
+    class _LegacyPreTrained(PreTrainedModel):
+        config_class = _LegacyConfig
+
+        def __init__(self, config: _LegacyConfig):
+            super().__init__(config)
+            self.embed = nn.Embedding(config.vocab_size, config.hidden_size)
+            self.head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+            # Intentionally omit self.post_init() like LLaDA's modeling_llada.py.
+
+        def tie_weights(self):  # Legacy 0-arg signature
+            return
+
+    cfg = _LegacyConfig()
+    model = _LegacyPreTrained(cfg)
+    model.save_pretrained(tmp_path)
+
+    # Without the shim on _LegacyPreTrained, transformers 5.x fails on all_tied_weights_keys.
+    vram_gate_probe._patch_llada_for_transformers_v5(_LegacyPreTrained)
+    reloaded = _LegacyPreTrained.from_pretrained(tmp_path, local_files_only=True, dtype=torch.float32)
+    assert hasattr(reloaded, "all_tied_weights_keys")
+    reloaded.tie_weights(missing_keys=set(), recompute_mapping=False)

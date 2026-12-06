@@ -2,7 +2,7 @@
 
 Verifies the mandatory 40 GB A100 memory budget rules before Stage 1+ runs:
 1. bf16 base weights + LoRA (r=16) + fp32 2-layer MLP span detector head
-2. Gradient checkpointing enabled
+2. Activation/gradient checkpointing enabled
 3. Sliced lm_head (only masked loss positions projected, never full [B, L, V])
 4. no_grad Pass 1 + sequential .backward() with target peak VRAM < 28 GiB at L <= 512
 """
@@ -10,6 +10,7 @@ Verifies the mandatory 40 GB A100 memory budget rules before Stage 1+ runs:
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import sys
@@ -20,9 +21,107 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _patch_llada_for_transformers_v5(model_cls: type) -> None:
+    """Apply in-memory compatibility fixes for pre-v5 LLaDA remote code on transformers 5.x."""
+    if not hasattr(model_cls, "all_tied_weights_keys"):
+        model_cls.all_tied_weights_keys = {}  # type: ignore[attr-defined]
+
+    if not getattr(model_cls, "_sv_t2m_init_patched", False):
+        orig_init = model_cls.__init__
+
+        def _patched_init(self, *args, **kwargs):
+            orig_init(self, *args, **kwargs)
+            if not hasattr(self, "all_tied_weights_keys"):
+                if hasattr(self, "get_expanded_tied_weights_keys"):
+                    try:
+                        self.all_tied_weights_keys = self.get_expanded_tied_weights_keys(all_submodels=False)
+                    except Exception:
+                        self.all_tied_weights_keys = {}
+                else:
+                    self.all_tied_weights_keys = {}
+
+        model_cls.__init__ = _patched_init  # type: ignore[method-assign]
+        model_cls._sv_t2m_init_patched = True  # type: ignore[attr-defined]
+
+    if hasattr(model_cls, "tie_weights") and not getattr(model_cls, "_sv_t2m_tie_patched", False):
+        sig = inspect.signature(model_cls.tie_weights)
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if not accepts_kwargs and "missing_keys" not in sig.parameters:
+            orig_tie = model_cls.tie_weights
+
+            def _patched_tie_weights(self, missing_keys=None, recompute_mapping=True, **kwargs):
+                return orig_tie(self)
+
+            model_cls.tie_weights = _patched_tie_weights  # type: ignore[method-assign]
+        model_cls._sv_t2m_tie_patched = True  # type: ignore[attr-defined]
+
+
+def _load_llada_model(model_dir: Path, device: torch.device) -> nn.Module:
+    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    config = AutoConfig.from_pretrained(str(model_dir), local_files_only=True, trust_remote_code=True)
+    auto_map = getattr(config, "auto_map", {}) or {}
+    class_ref = auto_map.get("AutoModelForCausalLM") or auto_map.get("AutoModel")
+    if class_ref is not None:
+        model_cls = get_class_from_dynamic_module(class_ref, str(model_dir), local_files_only=True)
+        _patch_llada_for_transformers_v5(model_cls)
+        model = model_cls.from_pretrained(
+            str(model_dir),
+            config=config,
+            local_files_only=True,
+            dtype=torch.bfloat16,
+        )
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            str(model_dir),
+            config=config,
+            local_files_only=True,
+            trust_remote_code=True,
+            dtype=torch.bfloat16,
+        )
+    return model.to(device)
+
+
+def _enable_llada_activation_checkpointing(model: nn.Module) -> str:
+    """Enable activation checkpointing and input grads on LLaDA or standard HF models."""
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    inner = getattr(base, "model", base)
+    mode = "none"
+    if hasattr(inner, "set_activation_checkpointing"):
+        inner.set_activation_checkpointing("whole_layer")
+        mode = "llada:whole_layer"
+    elif getattr(base, "supports_gradient_checkpointing", False):
+        base.gradient_checkpointing_enable()
+        mode = "hf:gradient_checkpointing"
+    else:
+        raise RuntimeError(f"Model {type(base).__name__} has neither set_activation_checkpointing nor HF checkpointing")
+
+    # Ensure inputs into the first checkpointed block require grad when base weights are frozen.
+    if hasattr(base, "enable_input_require_grads"):
+        try:
+            base.enable_input_require_grads()
+            return mode
+        except Exception:
+            pass
+    wte = None
+    if hasattr(inner, "transformer") and hasattr(inner.transformer, "wte"):
+        wte = inner.transformer.wte
+    elif hasattr(base, "get_input_embeddings"):
+        wte = base.get_input_embeddings()
+    if wte is None:
+        raise RuntimeError("Could not locate input embedding layer to enable input grads")
+
+    def _make_inputs_require_grad(_module, _args, output):
+        if isinstance(output, torch.Tensor) and output.is_floating_point():
+            output.requires_grad_(True)
+
+    wte.register_forward_hook(_make_inputs_require_grad)
+    return mode
+
+
 def _get_lm_head(model: nn.Module) -> nn.Module:
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
-    # LLaDAModelLM -> model (LLaDAModel) -> transformer.ff_out
     if hasattr(base, "model") and hasattr(base.model, "transformer") and hasattr(base.model.transformer, "ff_out"):
         return base.model.transformer.ff_out
     if hasattr(base, "transformer") and hasattr(base.transformer, "ff_out"):
@@ -69,11 +168,7 @@ def _extract_backbone_hidden(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """Run transformer trunk WITHOUT materializing full [B, L, V] logits on lm_head.
-
-    Uses a temporary forward_pre_hook on lm_head to capture the live pre-head hidden
-    states [B, L, D] and feed a 0-token slice [B, 0, D] into lm_head.
-    """
+    """Run transformer trunk WITHOUT materializing full [B, L, V] logits on lm_head."""
     captured: dict[str, torch.Tensor] = {}
 
     def _capture_and_skip(_module: nn.Module, args: tuple[torch.Tensor, ...]):
@@ -102,7 +197,6 @@ def run_vram_gate(
     out_json: Path | None,
 ) -> dict:
     from peft import LoraConfig, TaskType, get_peft_model
-    from transformers import AutoModelForCausalLM
 
     if not torch.cuda.is_available():
         raise RuntimeError("vram_gate_probe requires a CUDA GPU")
@@ -113,15 +207,8 @@ def run_vram_gate(
     _ = torch.empty(0, device=device)
     torch.cuda.reset_peak_memory_stats(device)
 
-    model = AutoModelForCausalLM.from_pretrained(
-        str(model_dir),
-        local_files_only=True,
-        trust_remote_code=True,
-        torch_dtype=torch.bfloat16,
-    ).to(device)
-    model.gradient_checkpointing_enable()
-    if hasattr(model, "enable_input_require_grads"):
-        model.enable_input_require_grads()
+    model = _load_llada_model(model_dir, device)
+    ckpt_mode = _enable_llada_activation_checkpointing(model)
 
     base_lm_head = _get_lm_head(model)
     targets, exclude = _detect_lora_targets(model, base_lm_head)
@@ -170,6 +257,13 @@ def run_vram_gate(
     sel_logits = lm_head(sel_hidden)
     loss_rep = F.cross_entropy(sel_logits.float(), targets_ids[loss_mask])
     loss_rep.backward()
+    lora_grad_nonzero = any(
+        p.grad is not None and p.grad.abs().sum().item() > 0
+        for n, p in model.named_parameters()
+        if "lora_" in n and p.requires_grad
+    )
+    if not lora_grad_nonzero:
+        raise RuntimeError("LoRA parameters received zero gradients after Pass 2 backward")
 
     # Pass 3: decoupled detector backward after graph 2 is freed.
     h_det = _extract_backbone_hidden(model, lm_head, input_ids, attn_mask)
@@ -196,6 +290,8 @@ def run_vram_gate(
         "lora_r": lora_r,
         "lora_targets": targets,
         "lora_excluded": exclude,
+        "activation_checkpointing": ckpt_mode,
+        "lora_grad_nonzero": lora_grad_nonzero,
         "hidden_size": hidden_size,
         "vocab_size": vocab_size,
         "trainable_param_count": sum(p.numel() for p in trainable_params),
