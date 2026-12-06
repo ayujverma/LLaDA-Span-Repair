@@ -97,7 +97,7 @@ def test_sliced_lm_head_matches_full_ce_and_never_materializes_full_logits() -> 
 
     # Reference full-sequence logits & gradients.
     full_logits = adapter.model(input_ids, attn)  # type: ignore[operator]
-    ref_loss = F.cross_entropy(full_logits[loss_mask].float(), targets[loss_mask], reduction="mean")
+    ref_loss = F.cross_entropy(full_logits[loss_mask], targets[loss_mask], reduction="mean")
     ref_grads = torch.autograd.grad(ref_loss, list(adapter.model.parameters()), allow_unused=True)  # type: ignore[attr-defined]
 
     # Spy on lm_head input shape during sliced_masked_ce to verify [N_sel, D] only.

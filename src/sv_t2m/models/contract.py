@@ -215,24 +215,27 @@ class MDMAdapter:
             raise ValueError(f"unsupported reduction {reduction!r}")
 
         n_sel = int(loss_mask.sum().item())
+        ce_dtype = torch.float64 if hidden_states.dtype == torch.float64 else torch.float32
         if n_sel == 0:
             if reduction == "none":
-                return hidden_states.new_empty((0,), dtype=torch.float32)
-            return hidden_states.sum().float() * 0.0
+                return hidden_states.new_empty((0,), dtype=ce_dtype)
+            return hidden_states.sum().to(ce_dtype) * 0.0
 
         selected_hidden = hidden_states[loss_mask]
         selected_targets = targets[loss_mask]
 
         if chunk_size is None or chunk_size <= 0 or n_sel <= chunk_size or reduction == "none":
             logits = self.model.project_hidden(selected_hidden)
-            return F.cross_entropy(logits.float(), selected_targets, reduction=reduction)
+            ce_logits = logits if logits.dtype == ce_dtype else logits.to(ce_dtype)
+            return F.cross_entropy(ce_logits, selected_targets, reduction=reduction)
 
-        total_loss = hidden_states.new_zeros((), dtype=torch.float32)
+        total_loss = hidden_states.new_zeros((), dtype=ce_dtype)
         for start in range(0, n_sel, chunk_size):
             end = min(start + chunk_size, n_sel)
             chunk_logits = self.model.project_hidden(selected_hidden[start:end])
+            ce_logits = chunk_logits if chunk_logits.dtype == ce_dtype else chunk_logits.to(ce_dtype)
             total_loss = total_loss + F.cross_entropy(
-                chunk_logits.float(),
+                ce_logits,
                 selected_targets[start:end],
                 reduction="sum",
             )
