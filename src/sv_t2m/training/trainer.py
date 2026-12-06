@@ -42,7 +42,7 @@ class TrainConfig:
     w_rep: float = 1.0
     w_mask: float = 0.25
     w_det: float = 0.5
-    mil_bag_weight: float = 0.25
+    mil_bag_weight: float = 0.0
     ce_chunk_size: int | None = 1024
     span_len: int = 16
     mlp_hidden: int = 128

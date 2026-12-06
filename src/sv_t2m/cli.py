@@ -655,7 +655,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--w-rep", type=float, default=1.0)
     p_tr.add_argument("--w-mask", type=float, default=0.25)
     p_tr.add_argument("--w-det", type=float, default=0.5)
-    p_tr.add_argument("--mil-bag-weight", type=float, default=0.25)
+    p_tr.add_argument("--mil-bag-weight", type=float, default=0.0)
     p_tr.add_argument("--lora-r", type=int, default=16)
     p_tr.add_argument("--no-gradient-checkpointing", action="store_true")
     p_tr.add_argument("--span-len", type=int, default=16)

@@ -51,21 +51,15 @@ if [[ -n "$avail_gb" && "$avail_gb" -ge 25 ]]; then
     MODEL_PATH=$TMP_MODEL
 fi
 
-# Auto-discover Stage 3 training rollouts & span head warm-start if available (never blocks if absent).
+# Auto-discover Stage 3 training rollouts if available (no unbalanced MIL or Stage 3 weight selection).
 if [[ -z "${ROLLOUTS_PATH:-}" ]]; then
     cand_rollouts="$SV_T2M_RETAINED/rollouts/stage3_v1/train.jsonl"
     if [[ -s "$cand_rollouts" ]]; then
         ROLLOUTS_PATH=$cand_rollouts
     fi
 fi
-if [[ -z "${INIT_SPAN_HEAD:-}" ]]; then
-    cand_head=$(ls -t "$SV_T2M_RETAINED"/stage3_gate/*/span_detector.pt 2>/dev/null | head -n1 || true)
-    if [[ -n "$cand_head" && -f "$cand_head" ]]; then
-        INIT_SPAN_HEAD=$cand_head
-    fi
-fi
 
-echo "Stage 4 Train config: SEED=$SEED MAX_UPDATES=$MAX_UPDATES LORA_R=$LORA_R ROLLOUTS_PATH=${ROLLOUTS_PATH:-none} INIT_SPAN_HEAD=${INIT_SPAN_HEAD:-none}"
+echo "Stage 4 Train config: SEED=$SEED MAX_UPDATES=$MAX_UPDATES LORA_R=$LORA_R ROLLOUTS_PATH=${ROLLOUTS_PATH:-none} INIT_SPAN_HEAD=${INIT_SPAN_HEAD:-scratch}"
 
 COMMON_ARGS=(
     --backbone llada
@@ -76,6 +70,7 @@ COMMON_ARGS=(
     --micro-batch-size 4
     --grad-accum-steps 4
     --lora-r "$LORA_R"
+    --mil-bag-weight 0.0
     --max-prompt-tokens 384
     --max-target-tokens 128
     --max-draft-tokens 512
