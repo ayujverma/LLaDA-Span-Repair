@@ -21,18 +21,18 @@ from .rollouts import RolloutRecord
 @dataclass(frozen=True)
 class GateTrainConfig:
     batch_size: int = 4
-    epochs: int = 15
+    epochs: int = 20
     lr: float = 1e-3
-    weight_decay: float = 1e-2
-    mlp_hidden: int = 256
-    pooling: str = "mean_max"
+    weight_decay: float = 5e-2
+    mlp_hidden: int = 128
+    pooling: str = "mil"
+    dropout: float = 0.2
     seed: int = 0
 
 
 @dataclass
 class ExtractedRolloutFeatures:
     record: RolloutRecord
-    span_features: torch.Tensor  # [M, D_pool] CPU float32/bfloat16
     token_hidden: torch.Tensor  # [L_draft, D] CPU bfloat16/float32
     raw_span_mean_risk: list[float]
     raw_span_max_risk: list[float]
@@ -43,10 +43,10 @@ def extract_rollout_features(
     adapter: MDMAdapter,
     records: list[RolloutRecord],
     *,
-    pooling: str = "mean_max",
+    pooling: str = "mil",
     batch_size: int = 4,
 ) -> list[ExtractedRolloutFeatures]:
-    """Run one no_grad pass per batch to cache span features, token hidden states, and raw token risks."""
+    """Run one no_grad pass per batch to cache token hidden states and raw output token risks."""
     adapter.model.eval()  # type: ignore[attr-defined]
     device = adapter.device
     pad_id = adapter.tokens.pad_token_id
@@ -76,7 +76,6 @@ def extract_rollout_features(
 
         hidden = adapter.forward_hidden(input_ids, attention_mask=attn_mask, meter=meter, tag="extract")
 
-        # Compute raw output token risk 1 - p(y_i | hidden) on response tokens only.
         token_risk = torch.zeros((bsz, max_len), dtype=torch.float32, device=device)
         if resp_mask.any():
             logits = adapter.logits_at(hidden, resp_mask).float()
@@ -95,30 +94,16 @@ def extract_rollout_features(
             draft_h = hidden[b, p_len : p_len + d_len, :]
             draft_r = token_risk[b, p_len : p_len + d_len]
 
-            sp_feats: list[torch.Tensor] = []
             raw_means: list[float] = []
             raw_maxes: list[float] = []
             for s, e in r.spans:
-                sl_h = draft_h[s:e, :].float()
-                mean_v = sl_h.mean(dim=0)
-                if pooling == "mean_max":
-                    max_v = sl_h.max(dim=0).values
-                    sp_feats.append(torch.cat((mean_v, max_v), dim=-1))
-                else:
-                    sp_feats.append(mean_v)
                 sl_r = draft_r[s:e]
                 raw_means.append(float(sl_r.mean().item()))
                 raw_maxes.append(float(sl_r.max().item()))
 
-            feat_tensor = (
-                torch.stack(sp_feats, dim=0).cpu()
-                if sp_feats
-                else torch.empty((0, hidden.shape[-1] * (2 if pooling == "mean_max" else 1)))
-            )
             out.append(
                 ExtractedRolloutFeatures(
                     record=r,
-                    span_features=feat_tensor,
                     token_hidden=draft_h.detach().cpu(),
                     raw_span_mean_risk=raw_means,
                     raw_span_max_risk=raw_maxes,
@@ -126,6 +111,17 @@ def extract_rollout_features(
             )
 
     return out
+
+
+def _flatten_span_slices(feats: list[ExtractedRolloutFeatures]) -> tuple[list[torch.Tensor], torch.Tensor]:
+    slices: list[torch.Tensor] = []
+    labels: list[float] = []
+    for f in feats:
+        sp_lbs = f.record.span_labels or []
+        for (s, e), y in zip(f.record.spans, sp_lbs):
+            slices.append(f.token_hidden[s:e, :])
+            labels.append(float(y))
+    return slices, torch.tensor(labels, dtype=torch.float32)
 
 
 def train_span_and_prism_probes(
@@ -142,7 +138,12 @@ def train_span_and_prism_probes(
         raise ValueError("No rollouts with span_labels available for training")
 
     span_head = SpanDetectorHead(
-        SpanDetectorConfig(hidden_size=hidden_size, mlp_hidden=cfg.mlp_hidden, pooling=cfg.pooling)
+        SpanDetectorConfig(
+            hidden_size=hidden_size,
+            mlp_hidden=cfg.mlp_hidden,
+            pooling=cfg.pooling,
+            dropout=cfg.dropout,
+        )
     ).to(device=device, dtype=torch.float32)
     prism_probe = PRISMTokenProbe(hidden_size=hidden_size, mlp_hidden=cfg.mlp_hidden, pooling="max").to(
         device=device, dtype=torch.float32
@@ -151,12 +152,8 @@ def train_span_and_prism_probes(
     opt_span = torch.optim.AdamW(span_head.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     opt_prism = torch.optim.AdamW(prism_probe.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
 
-    all_sp_x = torch.cat([f.span_features.float() for f in labeled], dim=0).to(device)
-    all_sp_y = torch.tensor(
-        [y for f in labeled for y in (f.record.span_labels or [])],
-        dtype=torch.float32,
-        device=device,
-    )
+    span_slices, span_y_cpu = _flatten_span_slices(labeled)
+    n_spans = len(span_slices)
 
     tok_labeled = [f for f in labeled if f.record.token_labels is not None and len(f.record.token_labels) > 0]
     all_tk_x = torch.cat([f.token_hidden.float() for f in tok_labeled], dim=0).to(device)
@@ -169,12 +166,14 @@ def train_span_and_prism_probes(
     span_head.train()
     prism_probe.train()
     for _epoch in range(cfg.epochs):
-        perm_sp = torch.randperm(all_sp_x.shape[0], device=device)
-        for s in range(0, all_sp_x.shape[0], 128):
-            idx = perm_sp[s : s + 128]
+        perm_sp = torch.randperm(n_spans).tolist()
+        for s in range(0, n_spans, 64):
+            batch_idx = perm_sp[s : s + 64]
+            batch_slices = [span_slices[i].to(device=device) for i in batch_idx]
+            batch_y = span_y_cpu[batch_idx].to(device=device)
             opt_span.zero_grad(set_to_none=True)
-            logits = span_head.forward_pooled_logits(all_sp_x[idx])
-            loss = F.binary_cross_entropy_with_logits(logits, all_sp_y[idx], reduction="mean")
+            logits = span_head.forward_span_slices(batch_slices, [len(batch_slices)])[0]
+            loss = F.binary_cross_entropy_with_logits(logits, batch_y, reduction="mean")
             loss.backward()
             opt_span.step()
 
@@ -212,11 +211,15 @@ def evaluate_probes_on_features(
     draft_errors: list[float] = []
 
     for f in feats:
-        sp_in = f.span_features.to(device=device, dtype=torch.float32)
-        gm_p = torch.sigmoid(span_head.forward_pooled_logits(sp_in)).cpu().tolist()
+        tk_in = f.token_hidden.to(device=device)
+        row_slices = [tk_in[s:e, :] for (s, e) in f.record.spans]
+        if row_slices:
+            gm_logits = span_head.forward_span_slices(row_slices, [len(row_slices)])[0]
+            gm_p = torch.sigmoid(gm_logits).cpu().tolist()
+        else:
+            gm_p = []
         gm_scores.append([float(x) for x in gm_p])
 
-        tk_in = f.token_hidden.to(device=device, dtype=torch.float32)
         tk_p = torch.sigmoid(prism_probe.forward_token_logits(tk_in)).cpu()
         p_max, p_mean = [], []
         for s, e in f.record.spans:
@@ -241,7 +244,11 @@ def evaluate_probes_on_features(
 
 
 def _safe_best_metric(metrics_by_method: dict[str, dict], methods: tuple[str, ...], key: str) -> float | None:
-    vals = [metrics_by_method[m].get(key) for m in methods if m in metrics_by_method and metrics_by_method[m].get(key) is not None]
+    vals = [
+        metrics_by_method[m].get(key)
+        for m in methods
+        if m in metrics_by_method and metrics_by_method[m].get(key) is not None
+    ]
     if not vals:
         return None
     return float(max(vals))

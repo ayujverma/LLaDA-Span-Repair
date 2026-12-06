@@ -78,8 +78,10 @@ PYTHONUNBUFFERED=1 "$SV_T2M_CLI" detector-gate \
     --batch-size 4 \
     --epochs 20 \
     --lr 1e-3 \
-    --mlp-hidden 256 \
-    --pooling mean_max \
+    --weight-decay 5e-2 \
+    --mlp-hidden 128 \
+    --pooling mil \
+    --dropout 0.2 \
     --device cuda \
     --dtype bfloat16 \
     --out-dir "$OUT" \

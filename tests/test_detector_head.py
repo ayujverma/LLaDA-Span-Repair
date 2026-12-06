@@ -18,43 +18,44 @@ from sv_t2m.sampling import SpanT2MConfig, SpanT2MSampler, partition_response_sp
 
 
 def test_l_det_exact_logit_gradient_and_zero_lm_head_gradient() -> None:
-    adapter = build_tiny_adapter(seed=0, dtype=torch.float64)
-    adapter.model.train()  # type: ignore[attr-defined]
-    head = SpanDetectorHead(SpanDetectorConfig(hidden_size=adapter.hidden_size, mlp_hidden=32, pooling="mean_max")).to(
-        dtype=torch.float64
-    )
+    for pooling in ("mil", "mean_max"):
+        adapter = build_tiny_adapter(seed=0, dtype=torch.float64)
+        adapter.model.train()  # type: ignore[attr-defined]
+        head = SpanDetectorHead(
+            SpanDetectorConfig(hidden_size=adapter.hidden_size, mlp_hidden=32, pooling=pooling, dropout=0.0)
+        ).to(dtype=torch.float64)
 
-    bsz, seq_len = 2, 16
-    x = torch.randint(0, 100, (bsz, seq_len))
-    attn = torch.ones((bsz, seq_len), dtype=torch.bool)
-    resp = torch.zeros((bsz, seq_len), dtype=torch.bool)
-    resp[:, 4:] = True
-    spans = partition_response_spans(resp, span_len=4)  # 3 spans per row -> 6 spans total
+        bsz, seq_len = 2, 16
+        x = torch.randint(0, 100, (bsz, seq_len))
+        attn = torch.ones((bsz, seq_len), dtype=torch.bool)
+        resp = torch.zeros((bsz, seq_len), dtype=torch.bool)
+        resp[:, 4:] = True
+        spans = partition_response_spans(resp, span_len=4)  # 3 spans per row -> 6 spans total
 
-    hidden = adapter.forward_hidden(x, attention_mask=attn)
-    logits_per_row = head.forward_logits(hidden, spans)
-    for t in logits_per_row:
-        t.retain_grad()
+        hidden = adapter.forward_hidden(x, attention_mask=attn)
+        logits_per_row = head.forward_logits(hidden, spans)
+        for t in logits_per_row:
+            t.retain_grad()
 
-    labels_per_row = [
-        torch.tensor([0.0, 1.0, 0.0], dtype=torch.float64),
-        torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64),
-    ]
-    loss = span_bce_loss(logits_per_row, labels_per_row)
-    loss.backward()
+        labels_per_row = [
+            torch.tensor([0.0, 1.0, 0.0], dtype=torch.float64),
+            torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64),
+        ]
+        loss = span_bce_loss(logits_per_row, labels_per_row)
+        loss.backward()
 
-    # Exact math: dL_det / ds_m = (sigmoid(s_m) - e_m) / M
-    flat_logits = torch.cat([t.detach() for t in logits_per_row], dim=0)
-    flat_labels = torch.cat(labels_per_row, dim=0)
-    expected_grad = (torch.sigmoid(flat_logits) - flat_labels) / float(flat_labels.numel())
-    actual_grad = torch.cat([t.grad for t in logits_per_row if t.grad is not None], dim=0)
-    assert torch.allclose(actual_grad, expected_grad, atol=1e-12, rtol=1e-12)
+        # Exact math: dL_det / ds_m = (sigmoid(s_m) - e_m) / M
+        flat_logits = torch.cat([t.detach() for t in logits_per_row], dim=0)
+        flat_labels = torch.cat(labels_per_row, dim=0)
+        expected_grad = (torch.sigmoid(flat_logits) - flat_labels) / float(flat_labels.numel())
+        actual_grad = torch.cat([t.grad for t in logits_per_row if t.grad is not None], dim=0)
+        assert torch.allclose(actual_grad, expected_grad, atol=1e-12, rtol=1e-12)
 
-    # Zero vocabulary LM-head gradient on L_det!
-    assert adapter.model.lm_head.weight.grad is None  # type: ignore[attr-defined]
-    # Trunk & detector head both receive gradients.
-    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in head.parameters())
-    assert adapter.model.embed_tokens.weight.grad is not None  # type: ignore[attr-defined]
+        # Zero vocabulary LM-head gradient on L_det!
+        assert adapter.model.lm_head.weight.grad is None  # type: ignore[attr-defined]
+        # Trunk & detector head both receive gradients.
+        assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in head.parameters())
+        assert adapter.model.embed_tokens.weight.grad is not None  # type: ignore[attr-defined]
 
 
 def test_span_detector_head_integrates_with_span_t2m_at_zero_extra_nfes() -> None:

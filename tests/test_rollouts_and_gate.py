@@ -120,27 +120,18 @@ def test_span_head_beats_token_prism_on_coupled_span_error() -> None:
             tok_h = torch.randn((n_spans * span_len, d_model), generator=g) * 0.2
             span_labels = []
             tok_labels = []
-            sp_feats = []
             raw_mean = []
             raw_max = []
 
             for m in range(n_spans):
                 s, e = m * span_len, (m + 1) * span_len
                 if m == faulty_span:
-                    # Coupled pattern: half tokens +signal, half tokens -signal -> Wait:
-                    # make token marginals indistinguishable (random sign per token), while
-                    # ALL tokens in faulty span carry +1.5 on dim 0? No, make faulty span have
-                    # token 0 = +2 on dim0, token 1 = -2 on dim0 (or orthogonal) vs clean zero-mean:
-                    # Here: clean spans have random +-1 on dim 0 per token (balanced 50/50);
-                    # faulty span has ALL tokens +1 on dim 0 -> single token +1 appears equally in clean & faulty!
                     tok_h[s:e, 0] = 1.5
                     span_labels.append(1.0)
                     tok_labels.extend([1.0] * span_len)
                     raw_mean.append(0.3)
                     raw_max.append(0.4)
                 else:
-                    # Clean spans still contain individual +1.5 tokens (so single-token PRISM sees +1.5 on clean tokens too!),
-                    # balanced by -1.5 tokens so the SPAN MEAN is ~0.0!
                     tok_h[s, 0] = 1.5
                     tok_h[s + 1, 0] = -1.5
                     tok_h[s + 2, 0] = 1.5
@@ -149,9 +140,6 @@ def test_span_head_beats_token_prism_on_coupled_span_error() -> None:
                     tok_labels.extend([0.0] * span_len)
                     raw_mean.append(0.3)
                     raw_max.append(0.4)
-
-                sl = tok_h[s:e]
-                sp_feats.append(torch.cat((sl.mean(dim=0), sl.max(dim=0).values), dim=-1))
 
             rec = RolloutRecord(
                 example_id=f"syn/{idx}",
@@ -169,7 +157,6 @@ def test_span_head_beats_token_prism_on_coupled_span_error() -> None:
             feats.append(
                 ExtractedRolloutFeatures(
                     record=rec,
-                    span_features=torch.stack(sp_feats, dim=0),
                     token_hidden=tok_h,
                     raw_span_mean_risk=raw_mean,
                     raw_span_max_risk=raw_max,
@@ -179,7 +166,7 @@ def test_span_head_beats_token_prism_on_coupled_span_error() -> None:
 
     train_feats = make_dataset(80, seed=10)
     val_feats = make_dataset(60, seed=20)
-    cfg = GateTrainConfig(epochs=25, lr=1e-2, mlp_hidden=32, pooling="mean_max", seed=0)
+    cfg = GateTrainConfig(epochs=25, lr=1e-2, mlp_hidden=32, pooling="mil", dropout=0.0, seed=0)
     span_head, prism_probe = train_span_and_prism_probes(
         train_feats, hidden_size=d_model, cfg=cfg, device=torch.device("cpu")
     )

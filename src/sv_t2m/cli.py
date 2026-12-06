@@ -419,8 +419,10 @@ def _cmd_detector_gate(args: argparse.Namespace) -> int:
         batch_size=args.batch_size,
         epochs=args.epochs,
         lr=args.lr,
+        weight_decay=args.weight_decay,
         mlp_hidden=args.mlp_hidden,
         pooling=args.pooling,
+        dropout=args.dropout,
         seed=args.seed,
     )
     report = run_detector_gate(
@@ -535,10 +537,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate.add_argument("--max-train", type=int, default=None)
     p_gate.add_argument("--max-val", type=int, default=None)
     p_gate.add_argument("--batch-size", type=int, default=4)
-    p_gate.add_argument("--epochs", type=int, default=15)
+    p_gate.add_argument("--epochs", type=int, default=20)
     p_gate.add_argument("--lr", type=float, default=1e-3)
-    p_gate.add_argument("--mlp-hidden", type=int, default=256)
-    p_gate.add_argument("--pooling", default="mean_max", choices=["mean", "mean_max"])
+    p_gate.add_argument("--weight-decay", type=float, default=5e-2)
+    p_gate.add_argument("--mlp-hidden", type=int, default=128)
+    p_gate.add_argument("--pooling", default="mil", choices=["mil", "mean", "mean_max"])
+    p_gate.add_argument("--dropout", type=float, default=0.2)
     p_gate.add_argument("--strict-gate", action="store_true")
     p_gate.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
     p_gate.add_argument("--dtype", default="float32", choices=["float32", "float64", "bfloat16", "float16"])
