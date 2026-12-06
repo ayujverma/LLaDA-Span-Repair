@@ -27,6 +27,7 @@ class GateTrainConfig:
     mlp_hidden: int = 128
     pooling: str = "mil"
     dropout: float = 0.2
+    mil_bag_weight: float = 0.5
     seed: int = 0
 
 
@@ -163,6 +164,10 @@ def train_span_and_prism_probes(
         device=device,
     )
 
+    ambiguous_failed = [
+        f for f in train_feats if (not f.record.passed) and f.record.span_labels is None and len(f.record.spans) > 0
+    ]
+
     span_head.train()
     prism_probe.train()
     for _epoch in range(cfg.epochs):
@@ -176,6 +181,30 @@ def train_span_and_prism_probes(
             loss = F.binary_cross_entropy_with_logits(logits, batch_y, reduction="mean")
             loss.backward()
             opt_span.step()
+
+        # MIL bag-level noisy-OR supervision on multi-span failed drafts (label_source="ambiguous_fail"):
+        # since the draft failed, P(>=1 span faulty) = 1 - prod_m (1 - g_m) -> 1.0.
+        if ambiguous_failed and cfg.mil_bag_weight > 0.0:
+            perm_bag = torch.randperm(len(ambiguous_failed)).tolist()
+            for s in range(0, len(perm_bag), 16):
+                bag_items = [ambiguous_failed[i] for i in perm_bag[s : s + 16]]
+                bag_slices: list[torch.Tensor] = []
+                bag_counts: list[int] = []
+                for f in bag_items:
+                    tk = f.token_hidden.to(device=device)
+                    for a, b in f.record.spans:
+                        bag_slices.append(tk[a:b, :])
+                    bag_counts.append(len(f.record.spans))
+                opt_span.zero_grad(set_to_none=True)
+                per_row_logits = span_head.forward_span_slices(bag_slices, bag_counts)
+                bag_losses = []
+                for row_logits in per_row_logits:
+                    log_all_clean = F.logsigmoid(-row_logits).sum()
+                    p_err = (-torch.expm1(log_all_clean)).clamp(1e-6, 1.0 - 1e-6)
+                    bag_losses.append(-torch.log(p_err))
+                bag_loss = cfg.mil_bag_weight * torch.stack(bag_losses).mean()
+                bag_loss.backward()
+                opt_span.step()
 
         perm_tk = torch.randperm(all_tk_x.shape[0], device=device)
         for s in range(0, all_tk_x.shape[0], 512):

@@ -165,8 +165,32 @@ def test_span_head_beats_token_prism_on_coupled_span_error() -> None:
         return feats
 
     train_feats = make_dataset(80, seed=10)
+    # Also include an ambiguous_fail rollout (span_labels=None) to exercise MIL bag supervision.
+    ambig_rec = RolloutRecord(
+        example_id="syn/ambig",
+        task="countdown",
+        split="train",
+        prompt_ids=[1, 2],
+        draft_ids=list(range(n_spans * span_len)),
+        passed=False,
+        reason="wrong_answer",
+        spans=[(m * span_len, (m + 1) * span_len) for m in range(n_spans)],
+        span_labels=None,
+        token_labels=None,
+        label_source="ambiguous_fail",
+    )
+    ambig_h = torch.zeros((n_spans * span_len, d_model))
+    ambig_h[:span_len, 0] = 1.5
+    train_feats.append(
+        ExtractedRolloutFeatures(
+            record=ambig_rec,
+            token_hidden=ambig_h,
+            raw_span_mean_risk=[0.3] * n_spans,
+            raw_span_max_risk=[0.4] * n_spans,
+        )
+    )
     val_feats = make_dataset(60, seed=20)
-    cfg = GateTrainConfig(epochs=25, lr=1e-2, mlp_hidden=32, pooling="mil", dropout=0.0, seed=0)
+    cfg = GateTrainConfig(epochs=25, lr=1e-2, mlp_hidden=32, pooling="mil", dropout=0.0, mil_bag_weight=0.5, seed=0)
     span_head, prism_probe = train_span_and_prism_probes(
         train_feats, hidden_size=d_model, cfg=cfg, device=torch.device("cpu")
     )
