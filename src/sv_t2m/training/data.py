@@ -333,7 +333,7 @@ def prepare_sv_t2m_microbatch(
         if r_len == 0:
             continue
         t_rate = rng.uniform(0.15, 0.85)
-        rand_m = torch.rand((r_len,), generator=gen, device="cpu").to(device) < t_rate
+        rand_m = torch.rand((r_len,), generator=gen, device=gen.device).to(device) < t_rate
         if not rand_m.any():
             rand_m[rng.randrange(r_len)] = True
         mask_loss_mask[b, p_len : p_len + r_len] = rand_m
